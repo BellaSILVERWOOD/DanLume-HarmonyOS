@@ -80,6 +80,25 @@ export interface CountdownItem {
   date: string;
 }
 
+/** 班级共用日程（服务器下发后缓存在本地，只读展示用） */
+export interface ClassEventRow {
+  uid: string;
+  classId: string;
+  title: string;
+  description: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  updatedAt: string;
+  deleted: boolean;
+}
+
+/** 我加入的班级 */
+export interface ClassInfo {
+  classId: string;
+  role: string;
+}
+
 /** 新建日程的入参（ArkTS 不允许把对象字面量直接当类型，必须显式声明） */
 export interface NewEventInput {
   title: string;
@@ -131,6 +150,18 @@ const SCHEMA: string[] = [
      date TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT ''
    )`,
+  `CREATE TABLE IF NOT EXISTS class_events (
+     uid TEXT PRIMARY KEY,
+     class_id TEXT NOT NULL DEFAULT '',
+     title TEXT NOT NULL DEFAULT '',
+     description TEXT NOT NULL DEFAULT '',
+     date TEXT NOT NULL DEFAULT '',
+     start_time TEXT NOT NULL DEFAULT '',
+     end_time TEXT NOT NULL DEFAULT '',
+     updated_at TEXT NOT NULL DEFAULT '',
+     deleted INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_class_events_date ON class_events(date)`,
   `CREATE TABLE IF NOT EXISTS chat_sessions (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      title TEXT NOT NULL DEFAULT '',
@@ -845,6 +876,61 @@ export class Db {
 
   static async countdownDelete(id: number): Promise<void> {
     await Db.need().executeSql('DELETE FROM countdowns WHERE id = ?', [id]);
+  }
+
+  // ---------------------------------------------------------------- 班级共用日程
+  /** 用服务器下发的列表覆盖本地缓存（含墓碑，按 deleted 过滤展示） */
+  static async classEventsReplace(classId: string, rows: ClassEventRow[]): Promise<void> {
+    await Db.need().executeSql('DELETE FROM class_events WHERE class_id = ?', [classId]);
+    for (const row of rows) {
+      const bucket: relationalStore.ValuesBucket = {
+        uid: row.uid,
+        class_id: classId,
+        title: row.title,
+        description: row.description,
+        date: row.date,
+        start_time: row.startTime,
+        end_time: row.endTime,
+        updated_at: row.updatedAt,
+        deleted: row.deleted ? 1 : 0,
+      };
+      await Db.need().insert('class_events', bucket);
+    }
+  }
+
+  /** 某一天的班级日程（不含墓碑） */
+  static async classEventsOn(date: string): Promise<ClassEventRow[]> {
+    const rows = await Db.need().querySql(
+      'SELECT uid, class_id, title, description, date, start_time, end_time, updated_at, deleted ' +
+      'FROM class_events WHERE date = ? AND deleted = 0 ORDER BY start_time', [date]);
+    const out: ClassEventRow[] = [];
+    while (rows.goToNextRow()) {
+      out.push({
+        uid: rows.getString(0),
+        classId: rows.getString(1),
+        title: rows.getString(2),
+        description: rows.getString(3),
+        date: rows.getString(4),
+        startTime: rows.getString(5),
+        endTime: rows.getString(6),
+        updatedAt: rows.getString(7),
+        deleted: rows.getLong(8) === 1,
+      });
+    }
+    rows.close();
+    return out;
+  }
+
+  /** 某个月有班级日程的日期（日历格子上打点用） */
+  static async classDatesInMonth(month: string): Promise<string[]> {
+    const rows = await Db.need().querySql(
+      'SELECT DISTINCT date FROM class_events WHERE date LIKE ? AND deleted = 0', [`${month}-%`]);
+    const out: string[] = [];
+    while (rows.goToNextRow()) {
+      out.push(rows.getString(0));
+    }
+    rows.close();
+    return out;
   }
 
   /** 计数类设置（usage_stats 用）：每次 +1 */

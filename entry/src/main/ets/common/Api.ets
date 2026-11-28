@@ -185,6 +185,36 @@ export class Api {
     return value;
   }
 
+  /** 通用 JSON GET（商业化门禁用：/schools 公开，/entitlement 需令牌） */
+  static async getJson(url: string, withToken: boolean): Promise<Record<string, Object>> {
+    const token = withToken ? await Api.token() : '';
+    const result = await request(http.RequestMethod.GET, url, null, token);
+    if (result.code !== 200) {
+      throw new Error(`HTTP ${result.code}`);
+    }
+    return JSON.parse(result.body) as Record<string, Object>;
+  }
+
+  /** 通用 JSON POST（带令牌） */
+  static async postJson(url: string, body: string, token: string): Promise<Record<string, Object>> {
+    const result = await request(http.RequestMethod.POST, url, body, token);
+    const data = JSON.parse(result.body.length > 0 ? result.body : '{}') as Record<string, Object>;
+    if (result.code !== 200) {
+      throw new Error(`${data['message'] ?? data['error'] ?? '请求失败'}（${result.code}）`);
+    }
+    return data;
+  }
+
+  /** 通用 JSON DELETE（带令牌） */
+  static async deleteJson(url: string, token: string): Promise<Record<string, Object>> {
+    const result = await request(http.RequestMethod.DELETE, url, null, token);
+    const data = JSON.parse(result.body.length > 0 ? result.body : '{}') as Record<string, Object>;
+    if (result.code !== 200) {
+      throw new Error(`${data['message'] ?? data['error'] ?? '请求失败'}（${result.code}）`);
+    }
+    return data;
+  }
+
   static async token(): Promise<string> {
     return await Db.getSetting('server_token', '');
   }

@@ -4,6 +4,9 @@ import { importSystemCalendar, importDlpk, exportDayToSystem, importIcsFile } fr
 import { PHONE_TOOL_NAMES, TOOL_LABELS, toolKey } from '../common/AiTools';
 import { sendMail, fetchInbox, fetchInboxList, fetchMailList, fetchMailBody, MailHeader } from '../common/Mail';
 import { syncEvents } from '../common/Sync';
+import { SchoolInfo, Entitlement, loadSchools, loadEntitlement } from '../common/Gate';
+import { joinClass, leaveClass, syncClassEvents, saveClassEvent } from '../common/ClassCal';
+import { ClassEventRow } from '../common/Db';
 import { parseMarkdown, MdBlock, MdKind, MdSpan } from '../common/Md';
 import common from '@ohos.app.ability.common';
 import reminderAgentManager from '@ohos.reminderAgentManager';
@@ -101,6 +104,23 @@ struct Index {
   @State mailDetail: string = '';
   @State mailLoading: boolean = false;
   @State syncing: boolean = false;
+  // 商业化门禁：院校等级 + 账号权益（全部以服务器返回为准）
+  @State schools: SchoolInfo[] = [];
+  @State schoolId: string = '';
+  @State entPlan: string = 'free';
+  @State entFeatures: string = 'schedule,papers';
+  // 班级共用日程
+  @State classInput: string = '';
+  @State classId: string = '';
+  @State classRole: string = '';
+  @State classDayRows: ClassEventRow[] = [];
+  @State classEditOpen: boolean = false;
+  @State classEditUid: string = '';
+  @State classEditTitle: string = '';
+  @State classEditDesc: string = '';
+  @State classEditDate: string = '';
+  @State classEditStart: string = '';
+  @State classEditEnd: string = '';
   // 小工具：备忘 / 倒计时 / 闪卡 / 番茄钟
   @State memos: MemoItem[] = [];
   @State memoDraft: string = '';
@@ -200,6 +220,8 @@ struct Index {
     this.reloadMail();
     this.reloadTools();
     this.reloadLibrary();
+    this.reloadGate().catch(() => { });
+    this.reloadClass().catch(() => { });
     void this.maybeOrganizeMemories();
     if (this.month.length === 0) {
       this.month = this.today.slice(0, 7);
@@ -243,13 +265,14 @@ struct Index {
     this.dayRows = await Db.eventsOn(this.selDate);
   }
 
-  selectDay(date: string): void {
+  async selectDay(date: string): Promise<void> {
     if (date.length === 0) {
       return;
     }
     this.selDate = date;
     this.editEventId = 0;
-    this.reloadDay();
+    await this.reloadDay();
+    await this.reloadClassDay();
   }
 
   jumpToday(): void {
@@ -322,6 +345,105 @@ struct Index {
     this.editAllDay = row.start_time.length === 0;
     this.editRemind = row.remind_minutes;
     this.sheetOpen = true;
+  }
+
+  cancelClassEdit(): void {
+    this.classEditOpen = false;
+    this.classEditUid = '';
+  }
+
+  /** 班级日程编辑表单（只有管理员会打开） */
+  @Builder
+  classEventSheet() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        Text('✕')
+          .fontSize(16)
+          .fontColor('#1f2328')
+          .width(36)
+          .height(36)
+          .textAlign(TextAlign.Center)
+          .borderRadius(18)
+          .backgroundColor('#F1F2F4')
+          .onClick(() => { this.cancelClassEdit(); })
+        Text(this.classEditUid.length > 0 ? '编辑班级日程' : '发布班级日程')
+          .fontSize(17)
+          .fontWeight(600)
+          .fontColor('#1f2328')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+        Text('✓')
+          .fontSize(18)
+          .fontColor('#ffffff')
+          .width(36)
+          .height(36)
+          .textAlign(TextAlign.Center)
+          .borderRadius(18)
+          .backgroundColor('#c8546a')
+          .onClick(() => { void this.saveClassEdit(); })
+      }
+      .width('100%')
+
+      Column({ space: 0 }) {
+        TextInput({ text: this.classEditTitle, placeholder: '标题（如：周五班会）' })
+          .height(52)
+          .fontSize(15)
+          .backgroundColor(Color.Transparent)
+          .onChange((v: string) => { this.classEditTitle = v; })
+        Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+        TextInput({ text: this.classEditDesc, placeholder: '说明 / 地点' })
+          .height(52)
+          .fontSize(14)
+          .backgroundColor(Color.Transparent)
+          .onChange((v: string) => { this.classEditDesc = v; })
+      }
+      .width('100%')
+      .borderRadius(16)
+      .backgroundColor(Color.White)
+
+      Column({ space: 0 }) {
+        Row({ space: 8 }) {
+          Text('日期').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+          Text(this.classEditDate).fontSize(13).fontColor('#8a8f98')
+        }
+        .width('100%')
+        .height(52)
+        .padding({ left: 12, right: 12 })
+        Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+        Row({ space: 6 }) {
+          TextInput({ text: this.classEditStart, placeholder: '开始 15:00' })
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(13)
+            .onChange((v: string) => { this.classEditStart = v; })
+          TextInput({ text: this.classEditEnd, placeholder: '结束 16:00' })
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(13)
+            .onChange((v: string) => { this.classEditEnd = v; })
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 4, bottom: 8 })
+      }
+      .width('100%')
+      .borderRadius(16)
+      .backgroundColor(Color.White)
+
+      if (this.classEditUid.length > 0) {
+        Button('删除这条班级日程')
+          .height(46)
+          .width('100%')
+          .backgroundColor(Color.White)
+          .fontColor('#c8546a')
+          .fontSize(15)
+          .onClick(() => { this.deleteClassEdit(); })
+      }
+      Blank()
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F2F3F5')
   }
 
   cancelEdit(): void {
@@ -735,6 +857,184 @@ struct Index {
     this.reloadToday();
   }
 
+  // ------------------------------------------------------------ 班级共用日程
+  async reloadClass(): Promise<void> {
+    this.classId = await Db.getSetting('class_id', '');
+    this.classDayRows = [];
+    if (this.classId.length === 0) {
+      this.classRole = '';
+      return;
+    }
+    try {
+      this.classRole = await syncClassEvents(this.classId);
+    } catch (e) {
+      console.info(`[class] sync failed: ${e}`);
+    }
+    await this.reloadClassDay();
+  }
+
+  async reloadClassDay(): Promise<void> {
+    const date = this.selDate.length > 0 ? this.selDate : this.today;
+    this.classDayRows = this.classId.length > 0 ? await Db.classEventsOn(date) : [];
+  }
+
+  async joinMyClass(): Promise<void> {
+    const result = await joinClass(this.classInput);
+    this.message = result.message;
+    if (result.ok) {
+      this.classInput = '';
+      await this.reloadClass();
+    }
+  }
+
+  leaveMyClass(): void {
+    if (this.classId.length === 0) {
+      return;
+    }
+    const id = this.classId;
+    AlertDialog.show({
+      title: '退出班级',
+      message: `确认退出 ${id} 吗？退出后看不到班级日程。`,
+      primaryButton: { value: '取消', action: () => { } },
+      secondaryButton: {
+        value: '退出',
+        fontColor: '#c8546a',
+        action: () => { void this.doLeaveClass(id); },
+      },
+    });
+  }
+
+  async doLeaveClass(id: string): Promise<void> {
+    try {
+      this.message = await leaveClass(id);
+    } catch (e) {
+      this.message = `退出失败：${e instanceof Error ? e.message : e}`;
+    }
+    await this.reloadClass();
+  }
+
+  newClassEvent(): void {
+    if (this.classRole !== 'admin') {
+      this.message = '只有班级管理员可以发班级日程';
+      return;
+    }
+    this.classEditUid = '';
+    this.classEditTitle = '';
+    this.classEditDesc = '';
+    this.classEditDate = this.selDate.length > 0 ? this.selDate : this.today;
+    this.classEditStart = '15:00';
+    this.classEditEnd = '16:00';
+    this.classEditOpen = true;
+  }
+
+  editClassEvent(row: ClassEventRow): void {
+    this.classEditUid = row.uid;
+    this.classEditTitle = row.title;
+    this.classEditDesc = row.description;
+    this.classEditDate = row.date;
+    this.classEditStart = row.startTime;
+    this.classEditEnd = row.endTime;
+    this.classEditOpen = true;
+  }
+
+  async saveClassEdit(): Promise<void> {
+    const row: ClassEventRow = {
+      uid: this.classEditUid,
+      classId: this.classId,
+      title: this.classEditTitle.trim(),
+      description: this.classEditDesc.trim(),
+      date: this.classEditDate,
+      startTime: this.classEditStart,
+      endTime: this.classEditEnd,
+      updatedAt: '',
+      deleted: false,
+    };
+    if (row.title.length === 0) {
+      this.message = '先写标题';
+      return;
+    }
+    this.message = await saveClassEvent(this.classId, row);
+    this.classEditOpen = false;
+    await this.reloadClassDay();
+  }
+
+  deleteClassEdit(): void {
+    if (this.classEditUid.length === 0) {
+      return;
+    }
+    const row: ClassEventRow = {
+      uid: this.classEditUid,
+      classId: this.classId,
+      title: this.classEditTitle,
+      description: this.classEditDesc,
+      date: this.classEditDate,
+      startTime: this.classEditStart,
+      endTime: this.classEditEnd,
+      updatedAt: '',
+      deleted: true,
+    };
+    AlertDialog.show({
+      title: '删除班级日程',
+      message: '确认删除这条班级日程吗？所有同学都会看不到。',
+      primaryButton: { value: '取消', action: () => { } },
+      secondaryButton: {
+        value: '删除',
+        fontColor: '#c8546a',
+        action: () => {
+          void this.doDeleteClassEdit(row);
+        },
+      },
+    });
+  }
+
+  async doDeleteClassEdit(row: ClassEventRow): Promise<void> {
+    this.message = await saveClassEvent(this.classId, row);
+    this.classEditOpen = false;
+    await this.reloadClassDay();
+  }
+
+  /** 加载院校名单与当前账号权益（服务器没部署时会退回安全默认） */
+  async reloadGate(): Promise<void> {
+    this.schools = await loadSchools();
+    this.schoolId = await Db.getSetting('school_id', '');
+    const ent: Entitlement = await loadEntitlement();
+    this.entPlan = ent.plan;
+    this.entFeatures = ent.features.join(',');
+  }
+
+  hasFeature(name: string): boolean {
+    return this.entFeatures.split(',').indexOf(name) >= 0;
+  }
+
+  /** 校内能力：选中的学校已适配 + 账号有 campus 权益 */
+  campusAvailable(): boolean {
+    let ready = false;
+    for (const item of this.schools) {
+      if (item.id === this.schoolId && item.ready) {
+        ready = true;
+      }
+    }
+    return ready && this.hasFeature('campus');
+  }
+
+  schoolLabel(): string {
+    for (const item of this.schools) {
+      if (item.id === this.schoolId) {
+        return item.name;
+      }
+    }
+    return this.schoolId.length > 0 ? this.schoolId : '未选择';
+  }
+
+  async pickSchool(id: string): Promise<void> {
+    this.schoolId = id;
+    await Db.setSetting('school_id', id);
+    this.message = this.campusAvailable()
+      ? `${this.schoolLabel()}：校内能力可用`
+      : `${this.schoolLabel()}：校内能力暂未开放，日程和论文可以正常使用`;
+    await this.reloadGate();
+  }
+
   async reloadAccount(): Promise<void> {
     this.accountName = await Db.getSetting('server_username', '');
   }
@@ -881,7 +1181,7 @@ struct Index {
     try {
       this.mailList = await fetchMailList(kind, 10);
       this.message = this.mailList.length > 0
-        ? `${kind === 'SENT' ? '发件箱' : '收件箱'} ${this.mailList.length} 封`
+        ? (kind === 'SENT' ? '发件箱' : '收件箱') + ' ' + this.mailList.length + ' 封'
         : '这个文件夹是空的';
     } catch (err) {
       this.message = `读邮件失败：${err instanceof Error ? err.message : err}`;
@@ -2994,8 +3294,69 @@ struct Index {
         this.settingsRow('邮件', this.mailAddress.length > 0 ? this.mailAddress : '未配置', 'mail')
         this.settingsRow('小工具', '备忘 / 倒计时 / 闪卡', 'mini')
         this.settingsRow('我的文献库', this.library.length > 0 ? `${this.library.length} 篇` : '还没有收藏', 'papers')
+        this.settingsRow('班级', this.classId.length > 0 ? `${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）` : '未加入', 'class')
         this.settingsRow('服务器与同步', this.serverUrl, 'sync')
         this.settingsRow('公告', this.notices.length > 0 ? `${this.notices.length} 条` : '点进去拉取', 'notice')
+      }
+
+      if (this.settingsPage === 'class') {
+        this.settingsHeader('班级')
+        if (this.classId.length === 0) {
+          Text('输入班级号加入（例如 fudan-2026-cs2）。第一个加入的人是管理员，可以发班级日程；同学都能看到班级安排，各自的私人日程不会共享。')
+            .fontSize(11)
+            .fontColor('#8a8f98')
+            .width('100%')
+          Row({ space: 8 }) {
+            TextInput({ text: this.classInput, placeholder: '班级号' })
+              .layoutWeight(1)
+              .height(40)
+              .borderRadius(10)
+              .onChange((v: string) => { this.classInput = v; })
+            Button('加入')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#c8546a')
+              .onClick(() => { void this.joinMyClass(); })
+          }
+          .width('100%')
+        } else {
+          Text(`${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）`)
+            .fontSize(14)
+            .fontWeight(500)
+            .fontColor('#1f2328')
+            .width('100%')
+          Row({ space: 8 }) {
+            Button('同步班级日程')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(12)
+              .backgroundColor('#F2F2F4')
+              .fontColor('#2b2f36')
+              .onClick(() => { void this.reloadClass(); })
+            if (this.classRole === 'admin') {
+              Button('发班级日程')
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(12)
+                .backgroundColor('#c8546a')
+                .onClick(() => { this.newClassEvent(); })
+            }
+            Button('退出班级')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(12)
+              .backgroundColor('#FBE9EC')
+              .fontColor('#c8546a')
+              .onClick(() => { this.leaveMyClass(); })
+          }
+          .width('100%')
+          Text(this.classRole === 'admin'
+            ? '你是管理员：在「日历」里点某一天，可以发班会通知和集体活动。'
+            : '成员只能看班级日程；班会和活动由管理员发布。')
+            .fontSize(11)
+            .fontColor('#9a9aa2')
+            .width('100%')
+        }
       }
 
       if (this.settingsPage === 'papers') {
@@ -3005,6 +3366,53 @@ struct Index {
 
       if (this.settingsPage === 'account') {
         this.settingsHeader('账号')
+        Column({ space: 6 }) {
+          Text('学校').fontSize(13).fontWeight(500).fontColor('#1f2328').width('100%')
+          Row({ space: 6 }) {
+            ForEach(this.schools, (item: SchoolInfo) => {
+              Text(item.name)
+                .fontSize(12)
+                .fontColor(this.schoolId === item.id ? '#FFFFFF' : '#1f2328')
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .borderRadius(14)
+                .backgroundColor(this.schoolId === item.id ? '#c8546a' : '#F2F2F4')
+                .onClick(() => { void this.pickSchool(item.id); })
+            }, (item: SchoolInfo) => item.id)
+          }
+          .width('100%')
+          Text(this.campusAvailable()
+            ? '校内能力：可用（可导入 cookie / 课表）'
+            : '校内能力：暂未开放；日程与论文可正常使用')
+            .fontSize(11)
+            .fontColor(this.campusAvailable() ? '#3f9e6a' : '#9a9aa2')
+            .width('100%')
+        }
+        .width('100%')
+        .padding(10)
+        .borderRadius(12)
+        .backgroundColor('#F7F7FA')
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 4 }) {
+          Text(`当前套餐：${this.entPlan === 'pro' ? 'Pro' : '免费'}`)
+            .fontSize(13)
+            .fontWeight(500)
+            .fontColor('#1f2328')
+            .width('100%')
+          Text(`可用能力：${this.entFeatures}`)
+            .fontSize(11)
+            .fontColor('#8a8f98')
+            .width('100%')
+          Text('现阶段所有功能免费开放；付费能力（论文查重 / 美化 / AI 率）已在服务器预留，上线后按账号权益自动生效。')
+            .fontSize(10)
+            .fontColor('#b9bcc4')
+            .width('100%')
+        }
+        .width('100%')
+        .padding(10)
+        .borderRadius(12)
+        .backgroundColor('#F7F7FA')
+        .alignItems(HorizontalAlign.Start)
       Text(this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号')
         .fontSize(14)
         .width('100%')
@@ -3932,6 +4340,56 @@ struct Index {
             .onClick(() => { this.openEditSheet(row); })
           }, (row: EventRow) => `${row.id}`)
 
+          ForEach(this.classDayRows, (row: ClassEventRow) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(row.startTime.length > 0 ? row.startTime : '全天')
+                  .fontSize(12)
+                  .fontColor('#5c6270')
+                if (row.endTime.length > 0) {
+                  Text(row.endTime).fontSize(11).fontColor('#9a9aa2')
+                }
+              }
+              .width(46)
+              .alignItems(HorizontalAlign.Start)
+              Column({ space: 3 }) {
+                Row({ space: 6 }) {
+                  Text(row.title)
+                    .fontSize(15)
+                    .fontWeight(500)
+                    .fontColor('#1f2328')
+                    .layoutWeight(1)
+                  Text('班级')
+                    .fontSize(10)
+                    .fontColor('#3b82f6')
+                    .backgroundColor('#E8F0FE')
+                    .borderRadius(6)
+                    .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                }
+                .width('100%')
+                if (row.description.length > 0) {
+                  Text(row.description)
+                    .fontSize(12)
+                    .fontColor('#9a9aa2')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor('#F4F7FF')
+            .onClick(() => {
+              if (this.classRole === 'admin') {
+                this.editClassEvent(row);
+              }
+            })
+          }, (row: ClassEventRow) => `c-${row.uid}-${row.title}`)
+
           Row({ space: 8 }) {
             Text('＋ 新建日程')
               .fontSize(14)
@@ -3984,6 +4442,11 @@ struct Index {
     .backgroundColor(Color.White)
     .bindSheet($$this.sheetOpen, this.eventSheet, {
       height: SheetSize.LARGE,
+      dragBar: false,
+      showClose: false,
+    })
+    .bindSheet($$this.classEditOpen, this.classEventSheet, {
+      height: SheetSize.MEDIUM,
       dragBar: false,
       showClose: false,
     })
