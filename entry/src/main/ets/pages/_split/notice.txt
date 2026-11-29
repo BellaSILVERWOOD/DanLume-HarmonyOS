@@ -1,0 +1,24 @@
+      if (this.settingsPage === 'notice') {
+      if (this.notices.length > 0) {
+        Text('公告')
+          .fontSize(13)
+          .fontWeight(500)
+          .width('100%')
+        ForEach(this.notices, (notice: NoticeItem) => {
+          Column({ space: 2 }) {
+            Text(notice.title).fontSize(14).width('100%')
+            Text(notice.body)
+              .fontSize(12)
+              .fontColor('#8a8f98')
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(10)
+          .borderRadius(10)
+          .backgroundColor('#F7F7FA')
+        }, (notice: NoticeItem) => `${notice.id}`)
+      }
+      }

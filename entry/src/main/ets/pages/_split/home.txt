@@ -1,0 +1,12 @@
+      if (this.settingsPage === '') {
+        Text('设置').fontSize(24).fontWeight(700).fontColor('#1f2328').width('100%')
+        this.settingsRow('账号', this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号', 'account')
+        this.settingsRow('AI 接口', `${this.aiProfiles.length} 组配置`, 'ai')
+        this.settingsRow('AI 工具权限', this.aiToolsOn ? '已开启' : '已关闭', 'tools')
+        this.settingsRow('邮件', this.mailAddress.length > 0 ? this.mailAddress : '未配置', 'mail')
+        this.settingsRow('小工具', '备忘 / 倒计时 / 闪卡', 'mini')
+        this.settingsRow('我的文献库', this.library.length > 0 ? `${this.library.length} 篇` : '还没有收藏', 'papers')
+        this.settingsRow('班级', this.classId.length > 0 ? `${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）` : '未加入', 'class')
+        this.settingsRow('服务器与同步', this.serverUrl, 'sync')
+        this.settingsRow('公告', this.notices.length > 0 ? `${this.notices.length} 条` : '点进去拉取', 'notice')
+      }

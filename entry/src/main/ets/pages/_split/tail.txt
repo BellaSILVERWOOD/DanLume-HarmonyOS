@@ -1,0 +1,698 @@
+      }
+
+      if (this.message.length > 0) {
+        Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
+      }
+      }
+      .padding(16)
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+    .align(Alignment.TopStart)
+  }
+
+  /** 论文工具按钮（不走回调参数：按 feature 直接分派） */
+  @Builder
+  paperToolButton(label: string, feature: string) {
+    Text(this.hasFeature(feature) ? label : label + '·需订阅')
+      .fontSize(12)
+      .fontColor(this.hasFeature(feature) ? '#1f2328' : '#b9bcc4')
+      .layoutWeight(1)
+      .height(34)
+      .textAlign(TextAlign.Center)
+      .borderRadius(10)
+      .backgroundColor(Color.White)
+      .onClick(() => {
+        if (!this.hasFeature(feature)) {
+          this.message = label + '是订阅功能；现阶段服务器还没开放，上线后会按账号权益自动可用';
+          return;
+        }
+        if (feature === 'paper_check') {
+          void this.runCheck();
+        } else if (feature === 'paper_beautify') {
+          void this.runBeautify();
+        } else {
+          void this.runAiRate();
+        }
+      })
+  }
+
+  /** 论文工具：查重 / 美化 / AI 率（现阶段免费，但按 entitlement 显示，以后收费不用改客户端） */
+  @Builder
+  paperToolsRow() {
+    Row({ space: 8 }) {
+      this.paperToolButton('查重', 'paper_check')
+      this.paperToolButton('美化', 'paper_beautify')
+      this.paperToolButton('AI 率', 'ai_rate')
+    }
+    .width('100%')
+  }
+
+  literatureTab() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        TextInput({ text: this.paperQuery, placeholder: '搜 arXiv，例如 cross-field MRI' })
+          .layoutWeight(1)
+          .height(40)
+          .borderRadius(10)
+          .onChange((value: string) => { this.paperQuery = value; })
+        Button(this.paperBusy ? '…' : '检索')
+          .height(40)
+          .backgroundColor('#c8546a')
+          .enabled(!this.paperBusy)
+          .onClick(() => { void this.searchPapers(); })
+      }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        Text('原文')
+          .fontSize(13)
+          .fontColor(this.paperToolMode === 'text' ? '#FFFFFF' : '#1f2328')
+          .layoutWeight(1)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.paperToolMode === 'text' ? '#c8546a' : '#F2F2F4')
+          .onClick(() => { this.paperToolMode = 'text'; })
+        Text('论文')
+          .fontSize(13)
+          .fontColor(this.paperToolMode === 'paper' ? '#FFFFFF' : '#1f2328')
+          .layoutWeight(1)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.paperToolMode === 'paper' ? '#c8546a' : '#F2F2F4')
+          .onClick(() => { this.paperToolMode = 'paper'; })
+      }
+      .width('100%')
+
+      if (this.paperToolMode === 'text') {
+        TextInput({ text: this.paperTitle, placeholder: '标题（可空）' })
+          .height(36)
+          .fontSize(13)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.paperTitle = v; })
+        TextArea({ text: this.paperText, placeholder: '粘贴论文正文（越长越准）' })
+          .height(140)
+          .fontSize(12)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.paperText = v; })
+        this.paperToolsRow()
+        if (this.paperToolResult.length > 0) {
+          Text(this.paperToolResult)
+            .fontSize(12)
+            .fontColor('#3a3a40')
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#F7F7FA')
+            .copyOption(CopyOptions.LocalDevice)
+        }
+      }
+
+      if (this.message.length > 0) {
+        Text(this.message).fontSize(12).fontColor('#8a8f98').width('100%')
+      }
+
+      List({ space: 8 }) {
+        ForEach(this.papers, (paper: PaperHit, i: number) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Text(this.paperSel === i ? '●' : '○')
+                .fontSize(18)
+                .fontColor(this.paperSel === i ? '#c8546a' : '#C7C9CE')
+                .width(30)
+                .height(30)
+                .textAlign(TextAlign.Center)
+                .onClick(() => { this.paperSel = this.paperSel === i ? -1 : i; })
+              Column({ space: 2 }) {
+                Text(paper.title).fontSize(14).width('100%')
+                Text(`${paper.year} · ${paper.authors}`)
+                  .fontSize(12)
+                  .fontColor('#8a8f98')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                Text(paper.summary)
+                  .fontSize(12)
+                  .fontColor('#5a5f68')
+                  .maxLines(3)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+              .onClick(() => { this.openLink(paper.url); })
+            }
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#F7F7FA')
+          }
+        }, (paper: PaperHit, i: number) => `${paper.url}-${i}`)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .onReachEnd(() => { void this.loadMorePapers(); })
+
+      if (this.paperSel >= 0) {
+        Row({ space: 8 }) {
+          this.paperAction('概要', () => { void this.paperSummaryAction(); })
+          this.paperAction('流程图', () => { void this.paperFlowAction(); })
+          this.paperAction('下载 PDF', () => { void this.paperDownloadAction(); })
+          this.paperAction('加入文献库', () => { void this.paperAddAction(); })
+        }
+        .width('100%')
+        this.paperToolsRow()
+      }
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  paperAction(label: string, action: () => void) {
+    Text(label)
+      .fontSize(12)
+      .fontColor('#1f2328')
+      .layoutWeight(1)
+      .height(38)
+      .textAlign(TextAlign.Center)
+      .borderRadius(10)
+      .backgroundColor(Color.White)
+      .onClick(action)
+  }
+
+  /** 新建 / 编辑日程的表单（底部升起的整页，照系统日历那个样式） */
+  @Builder
+  eventSheet() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        Text('✕')
+          .fontSize(16)
+          .fontColor('#1f2328')
+          .width(36)
+          .height(36)
+          .textAlign(TextAlign.Center)
+          .borderRadius(18)
+          .backgroundColor('#F1F2F4')
+          .onClick(() => { this.cancelEdit(); })
+        Text(this.editEventId > 0 ? '编辑日程' : '新建日程')
+          .fontSize(17)
+          .fontWeight(600)
+          .fontColor('#1f2328')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+        Text('✓')
+          .fontSize(18)
+          .fontColor('#ffffff')
+          .width(36)
+          .height(36)
+          .textAlign(TextAlign.Center)
+          .borderRadius(18)
+          .backgroundColor('#c8546a')
+          .onClick(() => { void this.saveSheet(); })
+      }
+      .width('100%')
+
+      Scroll() {
+        Column({ space: 12 }) {
+          Column() {
+            TextInput({ text: this.editTitle, placeholder: '标题' })
+              .height(52)
+              .fontSize(15)
+              .backgroundColor(Color.Transparent)
+              .onChange((v: string) => { this.editTitle = v; })
+            Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+            TextInput({ text: this.editDesc, placeholder: '描述 / 地点' })
+              .height(52)
+              .fontSize(14)
+              .backgroundColor(Color.Transparent)
+              .onChange((v: string) => { this.editDesc = v; })
+          }
+          .width('100%')
+          .borderRadius(16)
+          .backgroundColor(Color.White)
+
+          Column() {
+            Row({ space: 8 }) {
+              Text('全天').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.editAllDay })
+                .selectedColor('#c8546a')
+                .onChange((v: boolean) => { this.editAllDay = v; })
+            }
+            .width('100%')
+            .height(52)
+            .padding({ left: 12, right: 12 })
+
+            Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+            Row({ space: 8 }) {
+              Text('日期').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+              Text(this.editDate).fontSize(13).fontColor('#8a8f98')
+              Text('›').fontSize(16).fontColor('#C7C9CE')
+            }
+            .width('100%')
+            .height(52)
+            .padding({ left: 12, right: 12 })
+            .onClick(() => { this.pickEditDate(); })
+
+            if (!this.editAllDay) {
+              Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+              Row({ space: 8 }) {
+                Text('开始').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+                Text(this.editStart).fontSize(13).fontColor('#8a8f98')
+                Text('›').fontSize(16).fontColor('#C7C9CE')
+              }
+              .width('100%')
+              .height(52)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => { this.pickTime(1); })
+
+              Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+              Row({ space: 8 }) {
+                Text('结束').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+                Text(this.editEnd).fontSize(13).fontColor('#8a8f98')
+                Text('›').fontSize(16).fontColor('#C7C9CE')
+              }
+              .width('100%')
+              .height(52)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => { this.pickTime(2); })
+            }
+          }
+          .width('100%')
+          .borderRadius(16)
+          .backgroundColor(Color.White)
+
+          Column() {
+            Row({ space: 8 }) {
+              Text('提醒').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+              Text(this.remindTextOf(this.editRemind)).fontSize(13).fontColor('#8a8f98')
+              Text('›').fontSize(16).fontColor('#C7C9CE')
+            }
+            .width('100%')
+            .height(52)
+            .padding({ left: 12, right: 12 })
+            .bindMenu(this.remindMenu)
+            Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
+            Row({ space: 8 }) {
+              Text('重复').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+              Text('不重复').fontSize(13).fontColor('#8a8f98')
+            }
+            .width('100%')
+            .height(52)
+            .padding({ left: 12, right: 12 })
+          }
+          .width('100%')
+          .borderRadius(16)
+          .backgroundColor(Color.White)
+
+          if (this.editEventId > 0) {
+            Button('删除日程')
+              .height(46)
+              .width('100%')
+              .backgroundColor(Color.White)
+              .fontColor('#c8546a')
+              .fontSize(15)
+              .onClick(() => { void this.deleteEditEvent(); })
+          }
+        }
+        .width('100%')
+        .padding({ bottom: 20 })
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .scrollBar(BarState.Off)
+      .align(Alignment.TopStart)
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F2F3F5')
+  }
+
+  /** 日历页 ⋯ 菜单 */
+  @Builder
+  calMenu() {
+    Column({ space: 2 }) {
+      Row() {
+        Text('回到今天').fontSize(13).fontColor('#1f2328')
+      }
+      .width(180)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => { this.jumpToday(); })
+      Row() {
+        Text('导入手机日历').fontSize(13).fontColor('#1f2328')
+      }
+      .width(180)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => { void this.importCalendar(); })
+      Row() {
+        Text('导入电脑数据包').fontSize(13).fontColor('#1f2328')
+      }
+      .width(180)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => { void this.importComputer(); })
+      Row() {
+        Text('导入 .ics / .vcs 日历').fontSize(13).fontColor('#1f2328')
+      }
+      .width(180)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => { void this.importIcs(); })
+      Row() {
+        Text('导出当天到系统日历').fontSize(13).fontColor('#1f2328')
+      }
+      .width(180)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => { void this.exportDayCalendar(); })
+    }
+    .width(180)
+    .padding(6)
+    .borderRadius(14)
+    .backgroundColor(Color.White)
+    .shadow({ radius: 18, color: '#1F2A2A40', offsetY: 6 })
+  }
+
+  @Builder
+  calendarTab() {
+    Column({ space: 10 }) {
+      // 顶栏：菜单 / 大月份 / 新增 / 更多
+      Row({ space: 10 }) {
+        Text('☰')
+          .fontSize(18)
+          .fontColor('#1f2328')
+          .width(38)
+          .height(38)
+          .textAlign(TextAlign.Center)
+          .borderRadius(19)
+          .backgroundColor(Color.White)
+          .onClick(() => { this.jumpToday(); })
+        Row({ space: 6 }) {
+          Text(`${parseInt(this.month.slice(5, 7), 10)} 月`)
+            .fontSize(28)
+            .fontWeight(700)
+            .fontColor('#1f2328')
+          Text(this.month.slice(0, 4))
+            .fontSize(12)
+            .fontColor('#9a9aa2')
+          Text('‹')
+            .fontSize(16)
+            .fontColor('#8a8f98')
+            .padding({ left: 6, right: 2 })
+            .onClick(() => { this.shiftMonth(-1); })
+          Text('›')
+            .fontSize(16)
+            .fontColor('#8a8f98')
+            .padding({ left: 2, right: 2 })
+            .onClick(() => { this.shiftMonth(1); })
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Bottom)
+        Text('＋')
+          .fontSize(22)
+          .fontColor('#1f2328')
+          .width(38)
+          .height(38)
+          .textAlign(TextAlign.Center)
+          .borderRadius(19)
+          .backgroundColor(Color.White)
+          .onClick(() => { this.openNewSheet(); })
+        Text('⋯')
+          .fontSize(20)
+          .fontColor('#1f2328')
+          .width(38)
+          .height(38)
+          .textAlign(TextAlign.Center)
+          .borderRadius(19)
+          .backgroundColor(Color.White)
+          .bindMenu(this.calMenu)
+      }
+      .width('100%')
+
+      Row() {
+        ForEach(['日', '一', '二', '三', '四', '五', '六'], (weekday: string) => {
+          Text(weekday)
+            .fontSize(11)
+            .fontColor('#9a9aa2')
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+        }, (weekday: string) => weekday)
+      }
+      .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.weekCells(), (cell: DayCell) => {
+          Column({ space: 2 }) {
+            Text(cell.day > 0 ? `${cell.day}` : '')
+              .fontSize(16)
+              .fontWeight(cell.today || this.selDate === cell.date ? 600 : 400)
+              .fontColor(this.selDate === cell.date && cell.day > 0
+                ? '#FFFFFF'
+                : (cell.today ? '#c8546a' : (cell.inMonth ? '#1f2328' : '#C7C9CE')))
+              .width(34)
+              .height(34)
+              .textAlign(TextAlign.Center)
+              .borderRadius(17)
+              .backgroundColor(this.selDate === cell.date && cell.day > 0 ? '#c8546a' : Color.Transparent)
+            Circle()
+              .width(4)
+              .height(4)
+              .fill(cell.count > 0 ? '#c8546a' : Color.Transparent)
+          }
+          .width('14.28%')
+          .height(52)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .onClick(() => { this.selectDay(cell.date); })
+        }, (cell: DayCell) => `${cell.date}-${cell.day}`)
+      }
+      .width('100%')
+
+      // 选中这天：大标题 + 日程卡片
+      Scroll() {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text(this.selDate === Db.today() ? '今天' : this.dayLabel())
+              .fontSize(18)
+              .fontWeight(700)
+              .fontColor('#1f2328')
+            Text(this.dayRows.length > 0 ? `${this.dayRows.length} 条` : '没有日程')
+              .fontSize(12)
+              .fontColor('#9a9aa2')
+          }
+          .width('100%')
+
+          if (this.dayRows.length === 0) {
+            Column() {
+              Text('这天还没有日程').fontSize(13).fontColor('#9a9aa2')
+            }
+            .width('100%')
+            .padding(24)
+            .borderRadius(16)
+            .backgroundColor(Color.White)
+          }
+          ForEach(this.dayRows, (row: EventRow) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(row.start_time.length > 0 ? row.start_time : '全天')
+                  .fontSize(12)
+                  .fontColor(row.done ? '#C3C5CB' : '#5c6270')
+                if (row.end_time.length > 0) {
+                  Text(row.end_time).fontSize(11).fontColor(row.done ? '#D0D2D7' : '#9a9aa2')
+                }
+              }
+              .width(46)
+              .alignItems(HorizontalAlign.Start)
+
+              Column() {
+                Circle()
+                  .width(9)
+                  .height(9)
+                  .fill(row.done ? '#C9CBD1' : '#c8546a')
+              }
+              .width(14)
+              .margin({ top: 4 })
+
+              Column({ space: 3 }) {
+                Row({ space: 6 }) {
+                  Text(row.title)
+                    .fontSize(15)
+                    .fontWeight(500)
+                    .fontColor(row.done ? '#B9BCC4' : '#1f2328')
+                    .layoutWeight(1)
+                  if (this.isConflict(row)) {
+                    Text('冲突')
+                      .fontSize(10)
+                      .fontColor('#c8546a')
+                      .backgroundColor('#FBE9EC')
+                      .borderRadius(6)
+                      .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                  }
+                }
+                .width('100%')
+                if (row.description.length > 0) {
+                  Text(row.description)
+                    .fontSize(12)
+                    .fontColor(row.done ? '#C9CBD1' : '#9a9aa2')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor(Color.White)
+            .shadow({ radius: 10, color: '#0D2A2A40', offsetY: 2 })
+            .onClick(() => { this.openEditSheet(row); })
+          }, (row: EventRow) => `${row.id}`)
+
+          ForEach(this.classDayRows, (row: ClassEventRow) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(row.startTime.length > 0 ? row.startTime : '全天')
+                  .fontSize(12)
+                  .fontColor('#5c6270')
+                if (row.endTime.length > 0) {
+                  Text(row.endTime).fontSize(11).fontColor('#9a9aa2')
+                }
+              }
+              .width(46)
+              .alignItems(HorizontalAlign.Start)
+              Column({ space: 3 }) {
+                Row({ space: 6 }) {
+                  Text(row.title)
+                    .fontSize(15)
+                    .fontWeight(500)
+                    .fontColor('#1f2328')
+                    .layoutWeight(1)
+                  Text('班级')
+                    .fontSize(10)
+                    .fontColor('#3b82f6')
+                    .backgroundColor('#E8F0FE')
+                    .borderRadius(6)
+                    .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                }
+                .width('100%')
+                if (row.description.length > 0) {
+                  Text(row.description)
+                    .fontSize(12)
+                    .fontColor('#9a9aa2')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor('#F4F7FF')
+            .onClick(() => {
+              if (this.classRole === 'admin') {
+                this.editClassEvent(row);
+              }
+            })
+          }, (row: ClassEventRow) => `c-${row.uid}-${row.title}`)
+
+          Row({ space: 8 }) {
+            Text('＋ 新建日程')
+              .fontSize(14)
+              .fontColor('#c8546a')
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(16)
+          .backgroundColor(Color.White)
+          .onClick(() => { this.openNewSheet(); })
+
+          if (this.message.length > 0) {
+            Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ bottom: 12 })
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .scrollBar(BarState.Off)
+      .align(Alignment.TopStart)
+    }
+    .padding({ left: 16, right: 16, top: 12 })
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F2F3F5')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Tabs({ index: this.currentTab }) {
+      TabContent() { this.todayTab() }.tabBar('首页')
+      TabContent() { this.calendarTab() }.tabBar('日历')
+      TabContent() { this.literatureTab() }.tabBar('文献')
+      TabContent() { this.chatTab() }.tabBar('梅子')
+      TabContent() { this.meTab() }.tabBar('我的')
+    }
+    .onChange((index: number) => {
+      this.currentTab = index;
+      // 提示是三个标签页共用的：切页时清掉，免得「登录失败」跑到「今日」上
+      this.message = '';
+      if (index === 1) {
+        this.reloadMonth();
+        this.reloadDay();
+      }
+    })
+    .barPosition(BarPosition.End)
+    .backgroundColor(Color.White)
+    .bindSheet($$this.sheetOpen, this.eventSheet, {
+      height: SheetSize.LARGE,
+      dragBar: false,
+      showClose: false,
+    })
+    .bindSheet($$this.classEditOpen, this.classEventSheet, {
+      height: SheetSize.MEDIUM,
+      dragBar: false,
+      showClose: false,
+    })
+    .width('100%')
+    .height('100%')
+
+      // 左侧抽屉（历史会话 / 记忆），右边是半透明遮罩，点一下关掉
+      if (this.drawer !== 'none') {
+        Row() {
+          this.drawerPanel()
+          Column()
+            .layoutWeight(1)
+            .height('100%')
+            .backgroundColor('#66000000')
+            .onClick(() => { this.closeDrawer(); })
+        }
+        .width('100%')
+        .height('100%')
+      }
+
+      if (this.mailOpen) {
+        this.mailPage()
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

@@ -99,6 +99,26 @@ export interface ClassInfo {
   role: string;
 }
 
+/** eLearning 作业（G13，桌面端同步下发，手机端只读） */
+export interface HomeworkRow {
+  uid: string;
+  title: string;
+  course: string;
+  due: string;
+  dueAt: string;
+  url: string;
+  kind: string;
+}
+
+/** 教务通知（G13，桌面端同步下发，手机端只读） */
+export interface CampusNoticeRow {
+  uid: string;
+  title: string;
+  url: string;
+  publishedAt: string;
+  source: string;
+}
+
 /** 新建日程的入参（ArkTS 不允许把对象字面量直接当类型，必须显式声明） */
 export interface NewEventInput {
   title: string;
@@ -196,6 +216,26 @@ const SCHEMA: string[] = [
      file_path TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT '',
      updated_at TEXT NOT NULL DEFAULT ''
+   )`,
+  `CREATE TABLE IF NOT EXISTS homework (
+     uid TEXT PRIMARY KEY,
+     title TEXT NOT NULL DEFAULT '',
+     course TEXT NOT NULL DEFAULT '',
+     due TEXT NOT NULL DEFAULT '',
+     due_at TEXT NOT NULL DEFAULT '',
+     url TEXT NOT NULL DEFAULT '',
+     kind TEXT NOT NULL DEFAULT '',
+     updated_at TEXT NOT NULL DEFAULT '',
+     deleted INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS campus_notices (
+     uid TEXT PRIMARY KEY,
+     title TEXT NOT NULL DEFAULT '',
+     url TEXT NOT NULL DEFAULT '',
+     published_at TEXT NOT NULL DEFAULT '',
+     source TEXT NOT NULL DEFAULT '',
+     updated_at TEXT NOT NULL DEFAULT '',
+     deleted INTEGER NOT NULL DEFAULT 0
    )`,
 ];
 
@@ -500,6 +540,165 @@ export class Db {
       };
       await Db.need().insert('events', bucket);
     }
+  }
+
+  // ---------------------------------------------------------------- G13 作业 / 教务通知同步
+  /** 服务器下发的一条作业合并进来（后写胜出 + 墓碑） */
+  static async syncApplyHomework(uid: string, payloadJson: string, updatedAt: string,
+    deleted: boolean): Promise<void> {
+    if (uid.length === 0) {
+      return;
+    }
+    const existing = await Db.need().querySql(
+      'SELECT uid, updated_at FROM homework WHERE uid = ?', [uid]);
+    let has = false;
+    let localUpdated = '';
+    if (existing.goToFirstRow()) {
+      has = true;
+      localUpdated = existing.getString(1);
+    }
+    existing.close();
+    if (has && localUpdated >= updatedAt) {
+      return; // 本地更新，别被旧数据覆盖
+    }
+    if (deleted) {
+      if (has) {
+        await Db.need().executeSql('UPDATE homework SET deleted = 1, updated_at = ? WHERE uid = ?',
+          [updatedAt, uid]);
+      }
+      return;
+    }
+    let payload: Record<string, Object> = {};
+    try {
+      payload = JSON.parse(payloadJson) as Record<string, Object>;
+    } catch (e) {
+      return;
+    }
+    const title = `${payload['title'] ?? ''}`;
+    if (title.length === 0) {
+      return;
+    }
+    const course = `${payload['course'] ?? ''}`;
+    const due = `${payload['due'] ?? ''}`;
+    const dueAt = `${payload['due_at'] ?? ''}`;
+    const url = `${payload['url'] ?? ''}`;
+    const kind = `${payload['kind'] ?? ''}`;
+    if (has) {
+      await Db.need().executeSql(
+        'UPDATE homework SET title = ?, course = ?, due = ?, due_at = ?, url = ?, kind = ?, ' +
+        'deleted = 0, updated_at = ? WHERE uid = ?',
+        [title, course, due, dueAt, url, kind, updatedAt, uid]);
+    } else {
+      const bucket: relationalStore.ValuesBucket = {
+        uid: uid,
+        title: title,
+        course: course,
+        due: due,
+        due_at: dueAt,
+        url: url,
+        kind: kind,
+        updated_at: updatedAt,
+        deleted: 0,
+      };
+      await Db.need().insert('homework', bucket);
+    }
+  }
+
+  /** 服务器下发的一条教务通知合并进来（后写胜出 + 墓碑） */
+  static async syncApplyNotice(uid: string, payloadJson: string, updatedAt: string,
+    deleted: boolean): Promise<void> {
+    if (uid.length === 0) {
+      return;
+    }
+    const existing = await Db.need().querySql(
+      'SELECT uid, updated_at FROM campus_notices WHERE uid = ?', [uid]);
+    let has = false;
+    let localUpdated = '';
+    if (existing.goToFirstRow()) {
+      has = true;
+      localUpdated = existing.getString(1);
+    }
+    existing.close();
+    if (has && localUpdated >= updatedAt) {
+      return;
+    }
+    if (deleted) {
+      if (has) {
+        await Db.need().executeSql('UPDATE campus_notices SET deleted = 1, updated_at = ? WHERE uid = ?',
+          [updatedAt, uid]);
+      }
+      return;
+    }
+    let payload: Record<string, Object> = {};
+    try {
+      payload = JSON.parse(payloadJson) as Record<string, Object>;
+    } catch (e) {
+      return;
+    }
+    const title = `${payload['title'] ?? ''}`;
+    if (title.length === 0) {
+      return;
+    }
+    const url = `${payload['url'] ?? ''}`;
+    const publishedAt = `${payload['published_at'] ?? ''}`;
+    const source = `${payload['source'] ?? ''}`;
+    if (has) {
+      await Db.need().executeSql(
+        'UPDATE campus_notices SET title = ?, url = ?, published_at = ?, source = ?, ' +
+        'deleted = 0, updated_at = ? WHERE uid = ?',
+        [title, url, publishedAt, source, updatedAt, uid]);
+    } else {
+      const bucket: relationalStore.ValuesBucket = {
+        uid: uid,
+        title: title,
+        url: url,
+        published_at: publishedAt,
+        source: source,
+        updated_at: updatedAt,
+        deleted: 0,
+      };
+      await Db.need().insert('campus_notices', bucket);
+    }
+  }
+
+  /** 作业清单（按截止时间升序，无截止的排后面） */
+  static async homeworkList(): Promise<HomeworkRow[]> {
+    const rows = await Db.need().querySql(
+      'SELECT uid, title, course, due, due_at, url, kind FROM homework WHERE deleted = 0 ' +
+      "ORDER BY CASE WHEN due = '' THEN 1 ELSE 0 END, due, title");
+    const out: HomeworkRow[] = [];
+    while (rows.goToNextRow()) {
+      out.push({
+        uid: rows.getString(0),
+        title: rows.getString(1),
+        course: rows.getString(2),
+        due: rows.getString(3),
+        dueAt: rows.getString(4),
+        url: rows.getString(5),
+        kind: rows.getString(6),
+      });
+    }
+    rows.close();
+    return out;
+  }
+
+  /** 教务通知清单（按发布时间倒序，没时间按插入序） */
+  static async campusNoticeList(): Promise<CampusNoticeRow[]> {
+    const rows = await Db.need().querySql(
+      'SELECT uid, title, url, published_at, source FROM campus_notices WHERE deleted = 0 ' +
+      'ORDER BY published_at DESC, rowid DESC');
+    const out: CampusNoticeRow[] = [];
+    while (rows.goToNextRow()) {
+      out.push({
+        uid: rows.getString(0),
+        title: rows.getString(1),
+        url: rows.getString(2),
+        publishedAt: rows.getString(3),
+        source: rows.getString(4),
+      });
+    }
+    rows.close();
+    return out;
   }
 
   /** 按 id 取一条（AI 工具改 / 删前先看看有没有） */

@@ -1,0 +1,59 @@
+      if (this.settingsPage === 'class') {
+        this.settingsHeader('班级')
+        if (this.classId.length === 0) {
+          Text('输入班级号加入（例如 fudan-2026-cs2）。第一个加入的人是管理员，可以发班级日程；同学都能看到班级安排，各自的私人日程不会共享。')
+            .fontSize(11)
+            .fontColor('#8a8f98')
+            .width('100%')
+          Row({ space: 8 }) {
+            TextInput({ text: this.classInput, placeholder: '班级号' })
+              .layoutWeight(1)
+              .height(40)
+              .borderRadius(10)
+              .onChange((v: string) => { this.classInput = v; })
+            Button('加入')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#c8546a')
+              .onClick(() => { void this.joinMyClass(); })
+          }
+          .width('100%')
+        } else {
+          Text(`${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）`)
+            .fontSize(14)
+            .fontWeight(500)
+            .fontColor('#1f2328')
+            .width('100%')
+          Row({ space: 8 }) {
+            Button('同步班级日程')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(12)
+              .backgroundColor('#F2F2F4')
+              .fontColor('#2b2f36')
+              .onClick(() => { void this.reloadClass(); })
+            if (this.classRole === 'admin') {
+              Button('发班级日程')
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(12)
+                .backgroundColor('#c8546a')
+                .onClick(() => { this.newClassEvent(); })
+            }
+            Button('退出班级')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(12)
+              .backgroundColor('#FBE9EC')
+              .fontColor('#c8546a')
+              .onClick(() => { this.leaveMyClass(); })
+          }
+          .width('100%')
+          Text(this.classRole === 'admin'
+            ? '你是管理员：在「日历」里点某一天，可以发班会通知和集体活动。'
+            : '成员只能看班级日程；班会和活动由管理员发布。')
+            .fontSize(11)
+            .fontColor('#9a9aa2')
+            .width('100%')
+        }
+      }

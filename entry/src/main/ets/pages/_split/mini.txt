@@ -1,0 +1,99 @@
+      if (this.settingsPage === 'mini') {
+        this.settingsHeader('小工具')
+
+      Text('小工具（备忘 / 倒计时 / 闪卡）')
+        .fontSize(13)
+        .fontWeight(500)
+        .width('100%')
+      Row({ space: 8 }) {
+        TextInput({ text: this.memoDraft, placeholder: '记一条备忘…' })
+          .layoutWeight(1)
+          .height(40)
+          .borderRadius(10)
+          .onChange((v: string) => { this.memoDraft = v; })
+        Button('记')
+          .width(56)
+          .height(40)
+          .fontSize(13)
+          .backgroundColor('#eeeeee')
+          .fontColor('#2b2f36')
+          .onClick(() => { void this.addMemoQuick(); })
+      }
+      .width('100%')
+      ForEach(this.memos, (item: MemoItem, i: number) => {
+        Text(item.body)
+          .fontSize(12)
+          .fontColor('#3a3a40')
+          .width('100%')
+          .padding(8)
+          .borderRadius(8)
+          .backgroundColor('#F7F7FA')
+          .onClick(() => { this.deleteMemo(item.id); })
+      }, (item: MemoItem, i: number) => `${item.id}-${item.body.length}`)
+
+      Row({ space: 8 }) {
+        TextInput({ text: this.cdTitle, placeholder: '倒计时名称' })
+          .layoutWeight(1)
+          .height(40)
+          .borderRadius(10)
+          .onChange((v: string) => { this.cdTitle = v; })
+        TextInput({ text: this.cdDate, placeholder: 'YYYY-MM-DD' })
+          .width(120)
+          .height(40)
+          .borderRadius(10)
+          .onChange((v: string) => { this.cdDate = v; })
+        Button('加')
+          .width(48)
+          .height(40)
+          .fontSize(13)
+          .backgroundColor('#eeeeee')
+          .fontColor('#2b2f36')
+          .onClick(() => { void this.addCountdownQuick(); })
+      }
+      .width('100%')
+      ForEach(this.countdowns, (item: CountdownItem, i: number) => {
+        Text(`${item.date}  ${item.title}`)
+          .fontSize(12)
+          .fontColor('#3a3a40')
+          .width('100%')
+          .padding(8)
+          .borderRadius(8)
+          .backgroundColor('#F7F7FA')
+          .onClick(() => { this.deleteCountdown(item.id); })
+      }, (item: CountdownItem, i: number) => `${item.id}-${item.date}`)
+
+      Row({ space: 8 }) {
+        Text(`共 ${this.flashTotal} 张闪卡`)
+          .fontSize(12)
+          .fontColor('#5c6270')
+          .layoutWeight(1)
+        Button('抽一张')
+          .height(36)
+          .fontSize(12)
+          .backgroundColor('#eeeeee')
+          .fontColor('#2b2f36')
+          .onClick(() => { void this.nextFlashcard(); })
+      }
+      .width('100%')
+      if (this.flashQ.length > 0) {
+        Column({ space: 8 }) {
+          Text(this.flashQ).fontSize(13).fontColor('#1f2328').width('100%')
+          if (this.flashReveal) {
+            Text(this.flashA).fontSize(13).fontColor('#5c6270').width('100%')
+          } else {
+            Button('显示答案')
+              .height(34)
+              .fontSize(12)
+              .backgroundColor('#FBE9EC')
+              .fontColor('#c8546a')
+              .onClick(() => { this.flashReveal = true; })
+          }
+        }
+        .width('100%')
+        .padding(10)
+        .borderRadius(10)
+        .backgroundColor('#F7F7FA')
+        .alignItems(HorizontalAlign.Start)
+      }
+
+      }

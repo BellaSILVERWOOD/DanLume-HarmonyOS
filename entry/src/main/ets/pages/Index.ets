@@ -1,12 +1,13 @@
-import { Db, EventRow, ChatSessionRow, MemoryRow, PaperRow, MemoItem, CountdownItem } from '../common/Db';
+import { Db, EventRow, ChatSessionRow, MemoryRow, PaperRow, MemoItem, CountdownItem, HomeworkRow, CampusNoticeRow } from '../common/Db';
 import { Api, PaperHit, AiProfile, ChatTurn } from '../common/Api';
 import { importSystemCalendar, importDlpk, exportDayToSystem, importIcsFile } from '../common/Migrate';
 import { PHONE_TOOL_NAMES, TOOL_LABELS, toolKey } from '../common/AiTools';
-import { sendMail, fetchInbox, fetchInboxList, fetchMailList, fetchMailBody, MailHeader } from '../common/Mail';
+import { sendMail, fetchInbox, fetchInboxList, fetchMailList, fetchMailListWithPreview, fetchMailBody, fetchMailAttachments, fetchMailAttachmentContent, MailHeader, MailAttachment } from '../common/Mail';
 import { syncEvents } from '../common/Sync';
 import { SchoolInfo, Entitlement, loadSchools, loadEntitlement } from '../common/Gate';
 import { joinClass, leaveClass, syncClassEvents, saveClassEvent } from '../common/ClassCal';
 import { ClassEventRow } from '../common/Db';
+import { duplicateReport, aiRateReport } from '../common/PaperTools';
 import { parseMarkdown, MdBlock, MdKind, MdSpan } from '../common/Md';
 import common from '@ohos.app.ability.common';
 import reminderAgentManager from '@ohos.reminderAgentManager';
@@ -92,6 +93,7 @@ struct Index {
   @State mailImapPort: string = '993';
   @State inboxText: string = '';
   @State mailBusy: boolean = false;
+  @State mailEdit: boolean = false;
   @State mailTo: string = '';
   @State mailSubject: string = '';
   @State mailBody: string = '';
@@ -101,9 +103,26 @@ struct Index {
   @State mailOpen: boolean = false;
   @State mailKind: string = 'INBOX';
   @State mailList: MailHeader[] = [];
+  @State mailShown: MailHeader[] = [];
   @State mailDetail: string = '';
   @State mailLoading: boolean = false;
+  // 邮箱：写信 / 抽屉 / 读信
+  @State mailCompose: boolean = false;
+  @State mailCc: string = '';
+  @State mailSearch: string = '';
+  @State mailDrawerOpen: boolean = false;
+  @State mailReading: boolean = false;
+  @State mailReadingSubject: string = '';
+  @State mailReadingFrom: string = '';
+  @State mailReadingDate: string = '';
+  @State mailReadingBody: string = '';
+  @State mailReadingSeq: number = 0;
+  @State mailAttachments: MailAttachment[] = [];
+  @State mailAttachBusy: boolean = false;
   @State syncing: boolean = false;
+  // G13 教务与课程：桌面端同步下发的作业 + 教务通知（手机端只读）
+  @State campusHomeworks: HomeworkRow[] = [];
+  @State campusNotices: CampusNoticeRow[] = [];
   // 商业化门禁：院校等级 + 账号权益（全部以服务器返回为准）
   @State schools: SchoolInfo[] = [];
   @State schoolId: string = '';
@@ -185,6 +204,12 @@ struct Index {
   @State paperNote: string = '';
   @State paperStars: number = 0;
   @State paperColor: string = '';
+  // 论文工具（查重 / 美化 / AI 率）：用户粘贴原文，或对选中的检索结果执行
+  @State paperToolMode: string = 'text';
+  @State paperTitle: string = '';
+  @State paperText: string = '';
+  @State paperToolBusy: boolean = false;
+  @State paperToolResult: string = '';
   @State listening: boolean = false;
   // 语音识别引擎（第一次用时创建，之后复用）
   asrEngine: speechRecognizer.SpeechRecognitionEngine | null = null;
@@ -1140,6 +1165,7 @@ struct Index {
     await Db.setSetting('mail_imap_host', this.mailImapHost.trim());
     await Db.setSetting('mail_imap_port', this.mailImapPort.trim());
     this.message = '邮箱设置已保存';
+    this.mailEdit = false;
   }
 
   /** 发一封测试邮件到自己 */
@@ -1150,7 +1176,7 @@ struct Index {
     this.mailBusy = true;
     this.message = '正在发测试邮件…';
     try {
-      this.message = await sendMail(this.mailAddress.trim(), 'DanLume 测试邮件',
+      this.message = await sendMail(this.mailAddress.trim(), '', 'DanLume 测试邮件',
         '这是一封来自手机端 DanLume 的测试邮件。');
     } catch (err) {
       this.message = `发送失败：${err}`;
@@ -1177,11 +1203,13 @@ struct Index {
   async loadMailbox(kind: string): Promise<void> {
     this.mailKind = kind;
     this.mailDetail = '';
+    this.mailSearch = '';
     this.mailLoading = true;
     try {
-      this.mailList = await fetchMailList(kind, 10);
+      this.mailList = await fetchMailListWithPreview(kind, 12);
+      this.mailShown = this.mailList;
       this.message = this.mailList.length > 0
-        ? (kind === 'SENT' ? '发件箱' : '收件箱') + ' ' + this.mailList.length + ' 封'
+        ? `${this.mailFolderLabel(kind)} ${this.mailList.length} 封`
         : '这个文件夹是空的';
     } catch (err) {
       this.message = `读邮件失败：${err instanceof Error ? err.message : err}`;
@@ -1189,14 +1217,92 @@ struct Index {
     this.mailLoading = false;
   }
 
+  mailFolderLabel(kind: string): string {
+    switch (kind) {
+      case 'INBOX':
+        return '收件箱';
+      case 'UNREAD':
+        return '未读';
+      case 'STARRED':
+        return '星标';
+      case 'SENT':
+      case 'OUTBOX':
+        return '发件箱';
+      case 'DRAFTS':
+        return '草稿';
+      case 'TRASH':
+        return '已删除';
+      case 'JUNK':
+        return '垃圾邮件';
+      default:
+        return kind;
+    }
+  }
+
   async openMailBody(item: MailHeader): Promise<void> {
     this.mailLoading = true;
+    this.mailReadingSubject = item.subject;
+    this.mailReadingFrom = this.mailKind === 'SENT' ? `发给：${item.to}` : item.from;
+    this.mailReadingDate = item.date;
+    this.mailReadingBody = '正在加载…';
+    this.mailReadingSeq = item.index;
+    this.mailAttachments = [];
+    this.mailReading = true;
     try {
-      this.mailDetail = await fetchMailBody(item.index, this.mailKind);
+      this.mailReadingBody = await fetchMailBody(item.index, this.mailKind);
     } catch (err) {
-      this.message = `读正文失败：${err instanceof Error ? err.message : err}`;
+      this.mailReadingBody = `读正文失败：${err instanceof Error ? err.message : err}`;
+    }
+    try {
+      this.mailAttachments = await fetchMailAttachments(item.index, this.mailKind);
+    } catch (err) {
+      this.mailAttachments = [];
     }
     this.mailLoading = false;
+  }
+
+  async openMailAttachment(att: MailAttachment): Promise<void> {
+    if (this.mailAttachBusy) {
+      return;
+    }
+    this.mailAttachBusy = true;
+    this.message = `正在下载 ${att.name}…`;
+    try {
+      const data = await fetchMailAttachmentContent(this.mailReadingSeq, this.mailKind, att.part, att.encoding);
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const safe = att.name.replace(/[\\/:*?"<>|]/g, '_');
+      const path = `${ctx.filesDir}/${Date.now()}_${safe}`;
+      const f = fsKit.openSync(path, fsKit.OpenMode.CREATE | fsKit.OpenMode.READ_WRITE | fsKit.OpenMode.TRUNC);
+      fsKit.writeSync(f.fd, data);
+      fsKit.closeSync(f);
+      this.message = `已保存附件 ${att.name}`;
+      try {
+        const uri = fileUri.getUriFromPath(path);
+        ctx.startAbility({ action: 'ohos.want.action.viewData', uri: uri })
+          .catch((err: Error) => {
+            this.message = `附件已保存，但打不开：${err.message}`;
+          });
+      } catch (err) {
+        this.message = `附件已保存，但打不开：${err instanceof Error ? err.message : err}`;
+      }
+    } catch (err) {
+      this.message = `下载附件失败：${err instanceof Error ? err.message : err}`;
+    } finally {
+      this.mailAttachBusy = false;
+    }
+  }
+
+  mailSize(n: number): string {
+    if (n <= 0) {
+      return '';
+    }
+    if (n < 1024) {
+      return `${n} B`;
+    }
+    if (n < 1024 * 1024) {
+      return `${Math.round(n / 1024)} KB`;
+    }
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
   }
 
   async previewInbox(): Promise<void> {
@@ -1241,13 +1347,22 @@ struct Index {
     }
     this.mailBusy = true;
     this.message = '正在发送…';
+    let sent = false;
     try {
-      this.message = await sendMail(to, this.mailSubject.trim(), this.mailBody);
+      this.message = await sendMail(to, this.mailCc.trim(), this.mailSubject.trim(), this.mailBody);
+      sent = this.message.startsWith('已发送');
       this.mailBody = '';
+      this.mailSubject = '';
+      this.mailTo = '';
+      this.mailCc = '';
     } catch (err) {
       this.message = `发送失败：${err instanceof Error ? err.message : err}`;
     }
     this.mailBusy = false;
+    if (sent) {
+      this.mailCompose = false;
+      void this.loadMailbox('SENT');
+    }
     AlertDialog.show({
       title: '发送邮件',
       message: this.message,
@@ -1662,6 +1777,13 @@ struct Index {
     }
   }
 
+  async doLogout(): Promise<void> {
+    await Api.logout();
+    this.accountName = '';
+    this.loginUser = '';
+    this.message = '已退出登录';
+  }
+
   /** 多端同步：把本地改动推上去，同时拉回别的设备的改动 */
   async doSync(): Promise<void> {
     if (this.syncing) {
@@ -1678,6 +1800,28 @@ struct Index {
     await this.reloadToday();
     await this.reloadMonth();
     await this.reloadDay();
+  }
+
+  /** G13：把同步下来的作业 / 教务通知读进本页状态 */
+  async loadCampus(): Promise<void> {
+    this.campusHomeworks = await Db.homeworkList();
+    this.campusNotices = await Db.campusNoticeList();
+  }
+
+  /** G13：教务与课程页的「同步」——拉一次账号服务器（作业/通知一起下来），再刷本页 */
+  async syncCampus(): Promise<void> {
+    if (this.syncing) {
+      return;
+    }
+    this.syncing = true;
+    this.message = '正在同步…';
+    try {
+      this.message = await syncEvents();
+    } catch (err) {
+      this.message = `同步失败：${err}`;
+    }
+    this.syncing = false;
+    await this.loadCampus();
   }
 
   async pullAnnouncements(): Promise<void> {
@@ -1848,6 +1992,88 @@ struct Index {
     this.chatSessionId = 0;
     this.currentTab = 3;
     this.message = '已放到梅子输入框';
+  }
+
+  // ------------------------------------------------------------ 论文工具
+  currentPaperText(): string {
+    if (this.paperToolMode === 'text') {
+      return this.paperText.trim();
+    }
+    const paper = this.selectedPaper();
+    return paper !== null ? `${paper.title}\n\n${paper.summary}` : '';
+  }
+
+  currentPaperTitle(): string {
+    if (this.paperToolMode === 'text') {
+      return this.paperTitle.trim();
+    }
+    const paper = this.selectedPaper();
+    return paper !== null ? paper.title : '';
+  }
+
+  showPaperResult(title: string, text: string): void {
+    AlertDialog.show({
+      title: title,
+      message: text,
+      confirm: { value: '知道了', action: () => { } },
+    });
+  }
+
+  /** 查重：整句重复 + 连续 12 字重合的老办法，给一个本地近似值 */
+  async runCheck(): Promise<void> {
+    const text = this.currentPaperText();
+    if (text.length < 40) {
+      this.message = '原文太短（至少 40 字），粘贴论文正文再试';
+      return;
+    }
+    if (this.paperToolBusy) {
+      return;
+    }
+    this.paperToolBusy = true;
+    this.message = '正在查重…';
+    this.showPaperResult('查重结果', duplicateReport(text));
+    this.message = '查重完成（本地近似，不联网）';
+    this.paperToolBusy = false;
+  }
+
+  /** AI 率：本地启发式（句长、连接词、排比），说明它只是参考 */
+  async runAiRate(): Promise<void> {
+    const text = this.currentPaperText();
+    if (text.length < 40) {
+      this.message = '原文太短（至少 40 字）';
+      return;
+    }
+    if (this.paperToolBusy) {
+      return;
+    }
+    this.paperToolBusy = true;
+    this.message = '正在估算 AI 率…';
+    this.showPaperResult('AI 率估算', aiRateReport(text));
+    this.message = 'AI 率估算完成（本地启发式，仅供参考）';
+    this.paperToolBusy = false;
+  }
+
+  /** 美化：调用模型重排格式（标题层级、参考文献、统一标点），不改内容 */
+  async runBeautify(): Promise<void> {
+    const text = this.currentPaperText();
+    if (text.length < 40) {
+      this.message = '原文太短（至少 40 字）';
+      return;
+    }
+    if (this.paperToolBusy) {
+      return;
+    }
+    this.paperToolBusy = true;
+    this.message = '正在排版…';
+    try {
+      const result = await Api.beautifyPaper(this.currentPaperTitle(), text);
+      this.paperEditId = 0;
+      this.paperToolResult = result;
+      this.message = '排版已生成（见下方），可长按复制';
+    } catch (e) {
+      this.message = `排版失败：${e instanceof Error ? e.message : e}`;
+    }
+    this.paperToolBusy = false;
   }
 
   paperColors(): string[] {
@@ -2863,88 +3089,409 @@ struct Index {
     .padding(16)
   }
 
-  @Builder
-  mailTab(label: string, kind: string) {
-    Text(label)
-      .fontSize(13)
-      .fontColor(this.mailKind === kind ? '#FFFFFF' : '#1f2328')
-      .layoutWeight(1)
-      .height(34)
-      .textAlign(TextAlign.Center)
-      .borderRadius(10)
-      .backgroundColor(this.mailKind === kind ? '#c8546a' : '#F2F2F4')
-      .onClick(() => { void this.loadMailbox(kind); })
+  applyMailFilter(): void {
+    const q = this.mailSearch.trim().toLowerCase();
+    if (q.length === 0) {
+      this.mailShown = this.mailList;
+      return;
+    }
+    this.mailShown = this.mailList.filter((h: MailHeader) => {
+      return h.subject.toLowerCase().indexOf(q) >= 0
+        || h.from.toLowerCase().indexOf(q) >= 0
+        || h.preview.toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  shortMailDate(date: string): string {
+    if (date.length === 0) {
+      return '';
+    }
+    const m = /(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/.exec(date);
+    if (m !== null) {
+      return `${m[2]} ${m[1]}`;
+    }
+    return date.length > 11 ? date.substring(0, 11) : date;
   }
 
   @Builder
-  mailPage() {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
+  mailFolderRow(label: string, glyph: string, kind: string) {
+    Row({ space: 12 }) {
+      Text(glyph).fontSize(16).fontColor('#8a8f98').width(22).textAlign(TextAlign.Center)
+      Text(label)
+        .fontSize(15)
+        .fontColor(this.mailKind === kind ? '#c8546a' : '#1f2328')
+        .fontWeight(this.mailKind === kind ? 600 : 400)
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+    .borderRadius(10)
+    .backgroundColor(this.mailKind === kind ? '#FBEAEE' : Color.Transparent)
+    .onClick(() => {
+      this.mailDrawerOpen = false;
+      void this.loadMailbox(kind);
+    })
+  }
+
+  @Builder
+  mailMenu() {
+    Column({ space: 2 }) {
+      Row() {
+        Text('附件').fontSize(13).fontColor('#1f2328')
+      }
+      .width(150)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => {
+        promptAction.showToast({ message: '附件在邮件里：点开任意邮件，附件列在正文下方', duration: 2000 });
+      })
+      Row() {
+        Text('设置').fontSize(13).fontColor('#1f2328')
+      }
+      .width(150)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(8)
+      .onClick(() => {
+        this.mailOpen = false;
+        this.currentTab = 4;
+        this.settingsPage = 'mail';
+      })
+    }
+    .width(150)
+    .padding(6)
+    .borderRadius(12)
+    .backgroundColor(Color.White)
+    .shadow({ radius: 16, color: '#1F2A2A40', offsetY: 6 })
+  }
+
+  @Builder
+  mailFolderDrawer() {
+    Column({ space: 0 }) {
+      Text('账户').fontSize(12).fontColor('#9a9aa2').width('100%')
+        .padding({ left: 16, right: 16, top: 16, bottom: 6 })
+      Row({ space: 10 }) {
+        Text(this.mailAddress.length > 0 ? this.mailAddress.charAt(0).toUpperCase() : '?')
+          .fontSize(18)
+          .fontWeight(700)
+          .fontColor('#FFFFFF')
+          .width(36)
+          .height(36)
+          .borderRadius(18)
+          .backgroundColor('#c8546a')
+          .textAlign(TextAlign.Center)
+        Column({ space: 1 }) {
+          Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
+            .fontSize(14)
+            .fontColor('#1f2328')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('IMAP / SMTP').fontSize(11).fontColor('#9a9aa2')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 6, bottom: 12 })
+      Divider().color('#ECECF0')
+
+      Column({ space: 2 }) {
+        this.mailFolderRow('收件箱', '✉', 'INBOX')
+        this.mailFolderRow('未读', '●', 'UNREAD')
+        this.mailFolderRow('星标', '★', 'STARRED')
+        this.mailFolderRow('发件箱', '↗', 'SENT')
+        this.mailFolderRow('草稿', '✎', 'DRAFTS')
+        this.mailFolderRow('垃圾邮件', '⚠', 'JUNK')
+        this.mailFolderRow('已删除', '✕', 'TRASH')
+      }
+      .width('100%')
+      .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+
+      Divider().color('#ECECF0')
+      Row({ space: 10 }) {
+        Text('＋').fontSize(16).fontColor('#c8546a').width(22).textAlign(TextAlign.Center)
+        Text('添加账户').fontSize(14).fontColor('#5c6270')
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .onClick(() => {
+        this.mailDrawerOpen = false;
+        this.mailOpen = false;
+        this.currentTab = 4;
+        this.settingsPage = 'mail';
+      })
+    }
+    .width('80%')
+    .height('100%')
+    .backgroundColor('#F7F7FA')
+    .shadow({ radius: 16, color: '#332A2A40', offsetX: 4 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  inboxPage() {
+    Column({ space: 0 }) {
+      Row({ space: 4 }) {
         Text('‹')
-          .fontSize(22)
+          .fontSize(24)
           .fontColor('#1f2328')
-          .width(32)
+          .width(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.mailOpen = false; })
-        Text('邮箱').fontSize(18).fontWeight(600).fontColor('#1f2328').layoutWeight(1)
-        Text(this.mailLoading ? '…' : '刷新')
-          .fontSize(13)
+        Text('☰')
+          .fontSize(20)
+          .fontColor('#1f2328')
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .onClick(() => { this.mailDrawerOpen = true; })
+        Column({ space: 1 }) {
+          Text(this.mailFolderLabel(this.mailKind)).fontSize(24).fontWeight(700).fontColor('#1f2328')
+          Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
+            .fontSize(11)
+            .fontColor('#9a9aa2')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Text('＋')
+          .fontSize(24)
           .fontColor('#c8546a')
-          .onClick(() => { void this.loadMailbox(this.mailKind); })
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .onClick(() => { this.mailCompose = true; })
+        Text('⋯')
+          .fontSize(20)
+          .fontColor('#1f2328')
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .bindMenu(this.mailMenu)
       }
       .width('100%')
+      .padding({ left: 8, right: 8, top: 8, bottom: 8 })
 
-      Row({ space: 8 }) {
-        this.mailTab('收件箱', 'INBOX')
-        this.mailTab('发件箱', 'SENT')
-      }
-      .width('100%')
+      TextInput({ text: this.mailSearch, placeholder: '搜索邮件' })
+        .height(36)
+        .width('100%')
+        .borderRadius(18)
+        .backgroundColor('#F2F2F4')
+        .margin({ left: 12, right: 12, bottom: 6 })
+        .onChange((v: string) => {
+          this.mailSearch = v;
+          this.applyMailFilter();
+        })
 
       if (this.message.length > 0) {
         Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
+          .padding({ left: 16, right: 16, bottom: 4 })
       }
 
-      List({ space: 6 }) {
-        ForEach(this.mailList, (item: MailHeader) => {
+      if (this.mailLoading && this.mailList.length === 0) {
+        Text('正在读取…').fontSize(12).fontColor('#9a9aa2').width('100%')
+          .textAlign(TextAlign.Center).margin({ top: 40 })
+      }
+
+      List({ space: 0 }) {
+        ForEach(this.mailShown, (item: MailHeader) => {
           ListItem() {
-            Column({ space: 2 }) {
-              Text(item.subject.length > 0 ? item.subject : '（无主题）')
-                .fontSize(14)
-                .fontColor('#1f2328')
-                .maxLines(1)
+            Column({ space: 3 }) {
+              Row() {
+                Text(this.mailKind === 'SENT' || this.mailKind === 'OUTBOX' ? `发给：${item.to}` : item.from)
+                  .fontSize(15)
+                  .fontWeight(600)
+                  .fontColor('#1f2328')
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.shortMailDate(item.date)).fontSize(11).fontColor('#b9bcc4')
+              }
+              .width('100%')
+              Text((item.hasAttachment ? '📎 ' : '') + (item.subject.length > 0 ? item.subject : '（无主题）'))
+                .fontSize(13)
+                .fontColor('#2b2f36')
                 .width('100%')
-              Text(this.mailKind === 'SENT' ? `发给：${item.to}` : item.from)
-                .fontSize(11)
-                .fontColor('#9a9aa2')
                 .maxLines(1)
-                .width('100%')
-              Text(item.date).fontSize(10).fontColor('#b9bcc4').width('100%')
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (item.preview.length > 0) {
+                Text(item.preview)
+                  .fontSize(11)
+                  .fontColor('#9a9aa2')
+                  .width('100%')
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
             }
             .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#F7F7FA')
+            .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+            .alignItems(HorizontalAlign.Start)
+            .border({ width: { bottom: 0.5 }, color: '#F0F0F3' })
             .onClick(() => { void this.openMailBody(item); })
           }
         }, (item: MailHeader) => `${this.mailKind}-${item.index}`)
       }
       .layoutWeight(1)
       .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+  }
 
-      if (this.mailDetail.length > 0) {
-        Scroll() {
-          Text(this.mailDetail).fontSize(12).fontColor('#3a3a40').width('100%')
-        }
-        .height(220)
+  @Builder
+  composePage() {
+    Column({ space: 0 }) {
+      Row({ space: 6 }) {
+        Text('‹')
+          .fontSize(24)
+          .fontColor('#1f2328')
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .onClick(() => { this.mailCompose = false; })
+        Text('写邮件').fontSize(18).fontWeight(700).fontColor('#1f2328').layoutWeight(1)
+        Text(this.mailBusy ? '发送中…' : '发送')
+          .fontSize(15)
+          .fontColor('#c8546a')
+          .padding({ left: 8, right: 8 })
+          .onClick(() => { void this.sendCompose(); })
+      }
+      .width('100%')
+      .padding({ left: 8, right: 12, top: 8, bottom: 8 })
+      Divider().color('#ECECF0')
+
+      Row({ space: 8 }) {
+        Text('收件人').fontSize(14).fontColor('#8a8f98').width(58)
+        TextInput({ text: this.mailTo, placeholder: '必填' })
+          .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
+          .onChange((v: string) => { this.mailTo = v; })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+      Divider().color('#F0F0F3')
+
+      Row({ space: 8 }) {
+        Text('抄送').fontSize(14).fontColor('#8a8f98').width(58)
+        TextInput({ text: this.mailCc, placeholder: 'Cc' })
+          .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
+          .onChange((v: string) => { this.mailCc = v; })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+      Divider().color('#F0F0F3')
+
+      Row({ space: 8 }) {
+        Text('主题').fontSize(14).fontColor('#8a8f98').width(58)
+        TextInput({ text: this.mailSubject, placeholder: '主题' })
+          .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
+          .onChange((v: string) => { this.mailSubject = v; })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+      Divider().color('#ECECF0')
+
+      TextArea({ text: this.mailBody, placeholder: '正文' })
+        .layoutWeight(1)
         .width('100%')
-        .padding(10)
-        .borderRadius(10)
-        .backgroundColor('#F4F4F7')
+        .backgroundColor(Color.Transparent)
+        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        .onChange((v: string) => { this.mailBody = v; })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Color.White)
+  }
+
+  @Builder
+  mailReadingPage() {
+    Column({ space: 0 }) {
+      Row({ space: 6 }) {
+        Text('‹')
+          .fontSize(24)
+          .fontColor('#1f2328')
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .onClick(() => { this.mailReading = false; })
+        Text(this.mailReadingSubject.length > 0 ? this.mailReadingSubject : '（无主题）')
+          .fontSize(16)
+          .fontWeight(700)
+          .fontColor('#1f2328')
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 8, right: 12, top: 8, bottom: 8 })
+      Divider().color('#ECECF0')
+      Scroll() {
+        Column({ space: 10 }) {
+          Text(this.mailReadingFrom).fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+          Text(this.mailReadingDate).fontSize(11).fontColor('#9a9aa2').width('100%')
+          Divider().color('#F0F0F3')
+          Text(this.mailReadingBody).fontSize(14).fontColor('#2b2f36').width('100%').lineHeight(22)
+          if (this.mailAttachments.length > 0) {
+            Divider().color('#F0F0F3')
+            Text('附件').fontSize(12).fontColor('#9a9aa2').width('100%')
+            ForEach(this.mailAttachments, (att: MailAttachment) => {
+              Row({ space: 8 }) {
+                Text('📎').fontSize(14)
+                Column({ space: 1 }) {
+                  Text(att.name)
+                    .fontSize(13)
+                    .fontColor('#1f2328')
+                    .width('100%')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(this.mailSize(att.size)).fontSize(10).fontColor('#9a9aa2')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                Text(this.mailAttachBusy ? '下载中…' : '下载')
+                  .fontSize(12)
+                  .fontColor('#c8546a')
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .border({ width: 0.5, color: '#e8aeb9' })
+                  .borderRadius(12)
+              }
+              .width('100%')
+              .padding({ top: 6, bottom: 6 })
+              .onClick(() => { void this.openMailAttachment(att); })
+            }, (att: MailAttachment) => `${this.mailReadingSeq}-${att.part}`)
+          }
+        }
+        .width('100%')
+        .padding(16)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.TopStart)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Color.White)
+  }
+
+  @Builder
+  mailPage() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.mailCompose) {
+        this.composePage()
+      } else if (this.mailReading) {
+        this.mailReadingPage()
+      } else {
+        this.inboxPage()
+      }
+      if (this.mailDrawerOpen) {
+        Row() {
+          this.mailFolderDrawer()
+          Column()
+            .layoutWeight(1)
+            .height('100%')
+            .backgroundColor('#66000000')
+            .onClick(() => { this.mailDrawerOpen = false; })
+        }
+        .width('100%')
+        .height('100%')
       }
     }
     .width('100%')
     .height('100%')
-    .padding(16)
     .backgroundColor(Color.White)
   }
 
@@ -3258,6 +3805,8 @@ struct Index {
       this.settingsPage = key;
       if (key === 'papers') {
         void this.reloadLibrary();
+      } else if (key === 'campus') {
+        void this.loadCampus();
       }
     })
   }
@@ -3279,603 +3828,810 @@ struct Index {
 
   @Builder
   meTab() {
-    // 设置页内容很长：必须包一层 Scroll，否则下面的「保存这组接口 / 邮件 / 小工具」点不到
     Scroll() {
       Column({ space: 12 }) {
       if (this.message.length > 0) {
-        Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
+        Text(this.message).fontSize(12).fontColor('#c8546a').width('100%').padding(16)
       }
-
       if (this.settingsPage === '') {
-        Text('设置').fontSize(24).fontWeight(700).fontColor('#1f2328').width('100%')
-        this.settingsRow('账号', this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号', 'account')
-        this.settingsRow('AI 接口', `${this.aiProfiles.length} 组配置`, 'ai')
-        this.settingsRow('AI 工具权限', this.aiToolsOn ? '已开启' : '已关闭', 'tools')
-        this.settingsRow('邮件', this.mailAddress.length > 0 ? this.mailAddress : '未配置', 'mail')
-        this.settingsRow('小工具', '备忘 / 倒计时 / 闪卡', 'mini')
-        this.settingsRow('我的文献库', this.library.length > 0 ? `${this.library.length} 篇` : '还没有收藏', 'papers')
-        this.settingsRow('班级', this.classId.length > 0 ? `${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）` : '未加入', 'class')
-        this.settingsRow('服务器与同步', this.serverUrl, 'sync')
-        this.settingsRow('公告', this.notices.length > 0 ? `${this.notices.length} 条` : '点进去拉取', 'notice')
-      }
-
-      if (this.settingsPage === 'class') {
-        this.settingsHeader('班级')
-        if (this.classId.length === 0) {
-          Text('输入班级号加入（例如 fudan-2026-cs2）。第一个加入的人是管理员，可以发班级日程；同学都能看到班级安排，各自的私人日程不会共享。')
-            .fontSize(11)
-            .fontColor('#8a8f98')
-            .width('100%')
-          Row({ space: 8 }) {
-            TextInput({ text: this.classInput, placeholder: '班级号' })
-              .layoutWeight(1)
-              .height(40)
-              .borderRadius(10)
-              .onChange((v: string) => { this.classInput = v; })
-            Button('加入')
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#c8546a')
-              .onClick(() => { void this.joinMyClass(); })
-          }
-          .width('100%')
-        } else {
-          Text(`${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）`)
-            .fontSize(14)
-            .fontWeight(500)
-            .fontColor('#1f2328')
-            .width('100%')
-          Row({ space: 8 }) {
-            Button('同步班级日程')
-              .layoutWeight(1)
-              .height(36)
-              .fontSize(12)
-              .backgroundColor('#F2F2F4')
-              .fontColor('#2b2f36')
-              .onClick(() => { void this.reloadClass(); })
-            if (this.classRole === 'admin') {
-              Button('发班级日程')
-                .layoutWeight(1)
-                .height(36)
-                .fontSize(12)
-                .backgroundColor('#c8546a')
-                .onClick(() => { this.newClassEvent(); })
-            }
-            Button('退出班级')
-              .layoutWeight(1)
-              .height(36)
-              .fontSize(12)
-              .backgroundColor('#FBE9EC')
-              .fontColor('#c8546a')
-              .onClick(() => { this.leaveMyClass(); })
-          }
-          .width('100%')
-          Text(this.classRole === 'admin'
-            ? '你是管理员：在「日历」里点某一天，可以发班会通知和集体活动。'
-            : '成员只能看班级日程；班会和活动由管理员发布。')
-            .fontSize(11)
-            .fontColor('#9a9aa2')
-            .width('100%')
-        }
-      }
-
-      if (this.settingsPage === 'papers') {
-        this.settingsHeader('我的文献库')
-        this.papersPage()
-      }
-
-      if (this.settingsPage === 'account') {
-        this.settingsHeader('账号')
-        Column({ space: 6 }) {
-          Text('学校').fontSize(13).fontWeight(500).fontColor('#1f2328').width('100%')
-          Row({ space: 6 }) {
-            ForEach(this.schools, (item: SchoolInfo) => {
-              Text(item.name)
-                .fontSize(12)
-                .fontColor(this.schoolId === item.id ? '#FFFFFF' : '#1f2328')
-                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                .borderRadius(14)
-                .backgroundColor(this.schoolId === item.id ? '#c8546a' : '#F2F2F4')
-                .onClick(() => { void this.pickSchool(item.id); })
-            }, (item: SchoolInfo) => item.id)
-          }
-          .width('100%')
-          Text(this.campusAvailable()
-            ? '校内能力：可用（可导入 cookie / 课表）'
-            : '校内能力：暂未开放；日程与论文可正常使用')
-            .fontSize(11)
-            .fontColor(this.campusAvailable() ? '#3f9e6a' : '#9a9aa2')
-            .width('100%')
-        }
-        .width('100%')
-        .padding(10)
-        .borderRadius(12)
-        .backgroundColor('#F7F7FA')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 4 }) {
-          Text(`当前套餐：${this.entPlan === 'pro' ? 'Pro' : '免费'}`)
-            .fontSize(13)
-            .fontWeight(500)
-            .fontColor('#1f2328')
-            .width('100%')
-          Text(`可用能力：${this.entFeatures}`)
-            .fontSize(11)
-            .fontColor('#8a8f98')
-            .width('100%')
-          Text('现阶段所有功能免费开放；付费能力（论文查重 / 美化 / AI 率）已在服务器预留，上线后按账号权益自动生效。')
-            .fontSize(10)
-            .fontColor('#b9bcc4')
-            .width('100%')
-        }
-        .width('100%')
-        .padding(10)
-        .borderRadius(12)
-        .backgroundColor('#F7F7FA')
-        .alignItems(HorizontalAlign.Start)
-      Text(this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号')
-        .fontSize(14)
-        .width('100%')
-      Text('用 DanLume 账号登录；忘记密码可用注册邮箱在网页版找回')
-        .fontSize(12)
-        .fontColor('#8a8f98')
-        .width('100%')
-      TextInput({ text: this.loginUser, placeholder: '学号 / 用户名' })
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.loginUser = value; })
-      TextInput({ text: this.loginPwd, placeholder: '密码' })
-        .type(InputType.Password)
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.loginPwd = value; })
-      Row({ space: 8 }) {
-        Button('登录')
-          .layoutWeight(1)
-          .height(40)
-          .backgroundColor('#c8546a')
-          .onClick(() => { void this.doLogin(); })
-      }
-      .width('100%')
-      }
-
-      if (this.settingsPage === 'notice') {
-        this.settingsHeader('公告')
-      Button('拉一次公告')
-        .height(40)
-        .width('100%')
-        .backgroundColor('#eeeeee')
-        .fontColor('#2b2f36')
-        .onClick(() => { void this.pullAnnouncements(); })
-      }
-
-      if (this.settingsPage === 'sync') {
-        this.settingsHeader('服务器与同步')
-
-      Button(this.syncing ? '同步中…' : '同步日程到云端')
-        .height(40)
-        .width('100%')
-        .backgroundColor('#eeeeee')
-        .fontColor('#2b2f36')
-        .onClick(() => { void this.doSync(); })
-
-      Text('服务器地址')
-        .fontSize(13)
-        .fontWeight(500)
-        .width('100%')
-      TextInput({ text: this.serverUrl, placeholder: 'https://43.108.99.38.sslip.io' })
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.serverUrl = value; })
-      }
-
-      if (this.settingsPage === 'ai') {
-        this.settingsHeader('AI 接口')
-
-      Text('AI 接口（OpenAI 兼容，可以存多组，聊天页顶部切换）')
-        .fontSize(13)
-        .fontWeight(500)
-        .width('100%')
-
-      ForEach(this.aiProfiles, (p: AiProfile, i: number) => {
-        Row({ space: 8 }) {
-          Column({ space: 2 }) {
-            Text(p.name).fontSize(14).fontColor('#1f2328').width('100%')
-            Text(p.model.length > 0 ? p.model : '未填模型')
-              .fontSize(11)
-              .fontColor('#9a9aa2')
-              .maxLines(1)
-              .width('100%')
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          if (p.name === this.aiActive) {
-            Text('当前').fontSize(11).fontColor('#c8546a')
-          }
-          Text('编辑')
-            .fontSize(12)
-            .fontColor('#5c6270')
-            .padding(4)
-            .onClick(() => { this.pickAiProfile(i); })
-          Text('删除')
-            .fontSize(12)
-            .fontColor('#c8546a')
-            .padding(4)
-            .onClick(() => { void this.deleteAiProfile(i); })
-        }
-        .width('100%')
-        .padding(10)
-        .borderRadius(10)
-        .backgroundColor('#F7F7FA')
-      }, (p: AiProfile, i: number) => `${i}-${p.name}`)
-
-      Button('＋ 新增一组接口')
-        .height(36)
-        .width('100%')
-        .backgroundColor('#F2F2F4')
-        .fontColor('#2b2f36')
-        .onClick(() => { this.newAiProfile(); })
-
-      Text(this.aiEditIndex !== -1 ? '正在编辑（改完点下面的保存）' : '点上面的「编辑 / 新增」再改字段')
+    Text('设置').fontSize(24).fontWeight(700).fontColor('#1f2328').width('100%')
+    this.settingsRow('账号', this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号', 'account')
+    this.settingsRow('教务与课程', '教务通知 / 作业 / 课程资源', 'campus')
+    this.settingsRow('AI 接口', `${this.aiProfiles.length} 组配置`, 'ai')
+    this.settingsRow('AI 工具权限', this.aiToolsOn ? '已开启' : '已关闭', 'tools')
+    this.settingsRow('邮件', this.mailAddress.length > 0 ? this.mailAddress : '未配置', 'mail')
+    this.settingsRow('小工具', '备忘 / 倒计时 / 闪卡', 'mini')
+    this.settingsRow('我的文献库', this.library.length > 0 ? `${this.library.length} 篇` : '还没有收藏', 'papers')
+    this.settingsRow('班级', this.classId.length > 0 ? `${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）` : '未加入', 'class')
+    this.settingsRow('服务器与同步', this.serverUrl, 'sync')
+    this.settingsRow('公告', this.notices.length > 0 ? `${this.notices.length} 条` : '点进去拉取', 'notice')
+      } else if (this.settingsPage === 'account') {
+        this.settingsAccountPage()
+      } else if (this.settingsPage === 'campus') {
+        this.settingsCampusPage()
+      } else if (this.settingsPage === 'sync') {
+        this.settingsSyncPage()
+      } else if (this.settingsPage === 'ai') {
+        this.settingsAiPage()
+      } else if (this.settingsPage === 'tools') {
+        this.settingsToolsPage()
+      } else if (this.settingsPage === 'mail') {
+        this.settingsMailPage()
+      } else if (this.settingsPage === 'mini') {
+        this.settingsMiniPage()
+      } else if (this.settingsPage === 'notice') {
+        this.settingsNoticePage()
+      } else if (this.settingsPage === 'class') {
+    this.settingsHeader('班级')
+    if (this.classId.length === 0) {
+      Text('输入班级号加入（例如 fudan-2026-cs2）。第一个加入的人是管理员，可以发班级日程；同学都能看到班级安排，各自的私人日程不会共享。')
         .fontSize(11)
         .fontColor('#8a8f98')
         .width('100%')
-      TextInput({ text: this.aiName, placeholder: '名字，如「DeepSeek」' })
-        .height(40)
+      Row({ space: 8 }) {
+        TextInput({ text: this.classInput, placeholder: '班级号' })
+          .layoutWeight(1)
+          .height(40)
+          .borderRadius(10)
+          .onChange((v: string) => { this.classInput = v; })
+        Button('加入')
+          .height(40)
+          .fontSize(13)
+          .backgroundColor('#c8546a')
+          .onClick(() => { void this.joinMyClass(); })
+      }
+      .width('100%')
+    } else {
+      Text(`${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）`)
+        .fontSize(14)
+        .fontWeight(500)
+        .fontColor('#1f2328')
         .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.aiName = value; })
-      TextInput({ text: this.aiBase, placeholder: '接口地址，如 https://api.deepseek.com/v1' })
-        .height(40)
+      Row({ space: 8 }) {
+        Button('同步班级日程')
+          .layoutWeight(1)
+          .height(36)
+          .fontSize(12)
+          .backgroundColor('#F2F2F4')
+          .fontColor('#2b2f36')
+          .onClick(() => { void this.reloadClass(); })
+        if (this.classRole === 'admin') {
+          Button('发班级日程')
+            .layoutWeight(1)
+            .height(36)
+            .fontSize(12)
+            .backgroundColor('#c8546a')
+            .onClick(() => { this.newClassEvent(); })
+        }
+        Button('退出班级')
+          .layoutWeight(1)
+          .height(36)
+          .fontSize(12)
+          .backgroundColor('#FBE9EC')
+          .fontColor('#c8546a')
+          .onClick(() => { this.leaveMyClass(); })
+      }
+      .width('100%')
+      Text(this.classRole === 'admin'
+        ? '你是管理员：在「日历」里点某一天，可以发班会通知和集体活动。'
+        : '成员只能看班级日程；班会和活动由管理员发布。')
+        .fontSize(11)
+        .fontColor('#9a9aa2')
         .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.aiBase = value; })
-      TextInput({ text: this.aiModel, placeholder: '模型名，如 deepseek-chat' })
-        .height(40)
+    }
+      } else if (this.settingsPage === 'papers') {
+        this.settingsHeader('我的文献库')
+        this.papersPage()
+      }
+    }
+    .width('100%')
+    .height('100%')
+      }
+    .scrollBar(BarState.Off)
+    .align(Alignment.TopStart)
+    .padding(16)
+  }
+
+  @Builder
+  settingsAccountPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('账号')
+    Column({ space: 6 }) {
+      Text('学校').fontSize(13).fontWeight(500).fontColor('#1f2328').width('100%')
+      Row({ space: 6 }) {
+        ForEach(this.schools, (item: SchoolInfo) => {
+          Text(item.name)
+            .fontSize(12)
+            .fontColor(this.schoolId === item.id ? '#FFFFFF' : '#1f2328')
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .borderRadius(14)
+            .backgroundColor(this.schoolId === item.id ? '#c8546a' : '#F2F2F4')
+            .onClick(() => { void this.pickSchool(item.id); })
+        }, (item: SchoolInfo) => item.id)
+      }
+      .width('100%')
+      Text(this.campusAvailable()
+        ? '校内能力：可用（可导入 cookie / 课表）'
+        : '校内能力：暂未开放；日程与论文可正常使用')
+        .fontSize(11)
+        .fontColor(this.campusAvailable() ? '#3f9e6a' : '#9a9aa2')
         .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.aiModel = value; })
-      TextInput({ text: this.aiKey, placeholder: 'API Key' })
-        .type(InputType.Password)
-        .height(40)
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(12)
+    .backgroundColor('#F7F7FA')
+    .alignItems(HorizontalAlign.Start)
+
+    Column({ space: 4 }) {
+      Text(`当前套餐：${this.entPlan === 'pro' ? 'Pro' : '免费'}`)
+        .fontSize(13)
+        .fontWeight(500)
+        .fontColor('#1f2328')
         .width('100%')
-        .borderRadius(10)
-        .onChange((value: string) => { this.aiKey = value; })
-      Button('保存这组接口')
+      Text(`可用能力：${this.entFeatures}`)
+        .fontSize(11)
+        .fontColor('#8a8f98')
+        .width('100%')
+      Text('现阶段所有功能免费开放；付费能力（论文查重 / 美化 / AI 率）已在服务器预留，上线后按账号权益自动生效。')
+        .fontSize(10)
+        .fontColor('#b9bcc4')
+        .width('100%')
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(12)
+    .backgroundColor('#F7F7FA')
+    .alignItems(HorizontalAlign.Start)
+  if (this.accountName.length > 0) {
+    Text(`已登录：${this.accountName}`)
+      .fontSize(14)
+      .width('100%')
+    Row({ space: 8 }) {
+      Button('退出登录')
+        .layoutWeight(1)
+        .height(40)
+        .backgroundColor('#FBE9EC')
+        .fontColor('#c8546a')
+        .onClick(() => { void this.doLogout(); })
+    }
+    .width('100%')
+  } else {
+    Text('还没登录账号')
+      .fontSize(14)
+      .width('100%')
+    Text('用 DanLume 账号登录；忘记密码可用注册邮箱在网页版找回')
+      .fontSize(12)
+      .fontColor('#8a8f98')
+      .width('100%')
+    TextInput({ text: this.loginUser, placeholder: '学号 / 用户名' })
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.loginUser = value; })
+    TextInput({ text: this.loginPwd, placeholder: '密码' })
+      .type(InputType.Password)
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.loginPwd = value; })
+    Row({ space: 8 }) {
+      Button('登录')
+        .layoutWeight(1)
+        .height(40)
+        .backgroundColor('#c8546a')
+        .onClick(() => { void this.doLogin(); })
+    }
+    .width('100%')
+  }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsCampusPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('教务与课程')
+
+      Button(this.syncing ? '同步中…' : '同步作业与通知')
         .height(40)
         .width('100%')
         .backgroundColor('#eeeeee')
         .fontColor('#2b2f36')
-        .onClick(() => { void this.saveAi(); })
+        .onClick(() => { void this.syncCampus(); })
 
-      }
-
-      if (this.settingsPage === 'tools') {
-        this.settingsHeader('AI 工具权限')
-
-      Row({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('允许 AI 调用工具').fontSize(13).fontWeight(500).fontColor('#1f2328')
-          Text('关掉就只聊天，不动你的日程和设置').fontSize(11).fontColor('#8a8f98')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        Toggle({ type: ToggleType.Switch, isOn: this.aiToolsOn })
-          .selectedColor('#c8546a')
-          .onChange((on: boolean) => { void this.setToolsOn(on); })
-      }
-      .width('100%')
-
-      if (this.aiToolsOn) {
-        Column({ space: 4 }) {
-          ForEach(PHONE_TOOL_NAMES, (name: string, i: number) => {
-            Row({ space: 8 }) {
-              Text(TOOL_LABELS[i])
-                .fontSize(12)
-                .fontColor('#3a3a40')
-                .layoutWeight(1)
-              Toggle({ type: ToggleType.Switch, isOn: this.toolOn[i] === true })
-                .selectedColor('#c8546a')
-                .onChange((on: boolean) => { void this.setToolOn(i, on); })
+      // eLearning 作业通知（桌面端同步下发，手机端只读）
+      Column({ space: 6 }) {
+        Text('eLearning 作业通知').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        if (this.campusHomeworks.length === 0) {
+          Text('还没有作业。先在电脑端登录 eLearning 并同步一次，这里就会出现。')
+            .fontSize(12).fontColor('#9a9aa2').width('100%')
+        } else {
+          ForEach(this.campusHomeworks, (h: HomeworkRow) => {
+            Column({ space: 2 }) {
+              Text(h.title)
+                .fontSize(13).fontColor('#1f2328').width('100%')
+                .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Row({ space: 6 }) {
+                if (h.course.length > 0) {
+                  Text(h.course).fontSize(11).fontColor('#8a8f98')
+                }
+                if (h.due.length > 0) {
+                  Text(h.due).fontSize(11).fontColor('#c8546a')
+                }
+              }
             }
             .width('100%')
-            .padding({ top: 2, bottom: 2 })
-          }, (name: string) => name)
-        }
-        .width('100%')
-        .padding(10)
-        .borderRadius(10)
-        .backgroundColor('#F7F7FA')
-      }
-
-      }
-
-      if (this.settingsPage === 'mail') {
-        this.settingsHeader('邮件')
-
-      Text('邮件')
-        .fontSize(13)
-        .fontWeight(500)
-        .width('100%')
-      TextInput({ text: this.mailAddress, placeholder: '邮箱地址，如 xxx@qq.com' })
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((v: string) => { this.mailAddress = v; })
-      TextInput({ text: this.mailAuth, placeholder: '授权码（QQ/163 不是登录密码）' })
-        .type(InputType.Password)
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((v: string) => { this.mailAuth = v; })
-      Row({ space: 8 }) {
-        Text('QQ / 163 / 复旦 / Gmail 可一键填服务器')
-          .fontSize(11)
-          .fontColor('#8a8f98')
-          .layoutWeight(1)
-        Button('自动填服务器')
-          .height(32)
-          .fontSize(12)
-          .backgroundColor('#FBE9EC')
-          .fontColor('#c8546a')
-          .onClick(() => { this.applyMailPreset(); })
-      }
-      .width('100%')
-      Row({ space: 8 }) {
-        TextInput({ text: this.mailSmtpHost, placeholder: 'SMTP 服务器' })
-          .layoutWeight(1)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.mailSmtpHost = v; })
-        TextInput({ text: this.mailSmtpPort, placeholder: '465' })
-          .width(70)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.mailSmtpPort = v; })
-      }
-      .width('100%')
-      Row({ space: 8 }) {
-        TextInput({ text: this.mailImapHost, placeholder: 'IMAP 服务器' })
-          .layoutWeight(1)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.mailImapHost = v; })
-        TextInput({ text: this.mailImapPort, placeholder: '993' })
-          .width(70)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.mailImapPort = v; })
-      }
-      .width('100%')
-      Row({ space: 8 }) {
-        Button('保存邮箱')
-          .layoutWeight(1)
-          .height(38)
-          .fontSize(12)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.saveMail(); })
-        Button(this.mailBusy ? '处理中…' : '发测试')
-          .layoutWeight(1)
-          .height(38)
-          .fontSize(12)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.testMail(); })
-        Button(this.mailBusy ? '处理中…' : '收件箱')
-          .layoutWeight(1)
-          .height(38)
-          .fontSize(12)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.previewInbox(); })
-      }
-      .width('100%')
-      if (this.inboxList.length > 0) {
-        ForEach(this.inboxList, (h: MailHeader) => {
-          Row({ space: 8 }) {
-            Column({ space: 2 }) {
-              Text(h.subject.length > 0 ? h.subject : '（无主题）')
-                .fontSize(12)
-                .fontColor('#1f2328')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-              Text(h.from)
-                .fontSize(11)
-                .fontColor('#9a9aa2')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-            }
-            .layoutWeight(1)
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor(Color.White)
             .alignItems(HorizontalAlign.Start)
-            Text(h.date.length > 16 ? h.date.substring(0, 16) : h.date)
-              .fontSize(10)
-              .fontColor('#b9bcc4')
-          }
-          .width('100%')
-          .padding(8)
-          .borderRadius(8)
-          .backgroundColor('#F7F7FA')
-          .onClick(() => { void this.openMail(h.index); })
-        }, (h: MailHeader) => `${h.index}`)
-      }
-      if (this.inboxDetail.length > 0) {
-        Text(this.inboxDetail)
-          .fontSize(12)
-          .fontColor('#3a3a40')
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor('#F7F7FA')
-      }
-
-      Text('写邮件').fontSize(12).fontColor('#5c6270').width('100%')
-      TextInput({ text: this.mailTo, placeholder: '收件人' })
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((v: string) => { this.mailTo = v; })
-      TextInput({ text: this.mailSubject, placeholder: '主题' })
-        .height(40)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((v: string) => { this.mailSubject = v; })
-      TextArea({ text: this.mailBody, placeholder: '正文' })
-        .height(90)
-        .width('100%')
-        .borderRadius(10)
-        .onChange((v: string) => { this.mailBody = v; })
-      Button(this.mailBusy ? '处理中…' : '发送')
-        .height(38)
-        .width('100%')
-        .fontSize(13)
-        .backgroundColor('#c8546a')
-        .onClick(() => { void this.sendCompose(); })
-
-      }
-
-      if (this.settingsPage === 'mini') {
-        this.settingsHeader('小工具')
-
-      Text('小工具（备忘 / 倒计时 / 闪卡）')
-        .fontSize(13)
-        .fontWeight(500)
-        .width('100%')
-      Row({ space: 8 }) {
-        TextInput({ text: this.memoDraft, placeholder: '记一条备忘…' })
-          .layoutWeight(1)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.memoDraft = v; })
-        Button('记')
-          .width(56)
-          .height(40)
-          .fontSize(13)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.addMemoQuick(); })
-      }
-      .width('100%')
-      ForEach(this.memos, (item: MemoItem, i: number) => {
-        Text(item.body)
-          .fontSize(12)
-          .fontColor('#3a3a40')
-          .width('100%')
-          .padding(8)
-          .borderRadius(8)
-          .backgroundColor('#F7F7FA')
-          .onClick(() => { this.deleteMemo(item.id); })
-      }, (item: MemoItem, i: number) => `${item.id}-${item.body.length}`)
-
-      Row({ space: 8 }) {
-        TextInput({ text: this.cdTitle, placeholder: '倒计时名称' })
-          .layoutWeight(1)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.cdTitle = v; })
-        TextInput({ text: this.cdDate, placeholder: 'YYYY-MM-DD' })
-          .width(120)
-          .height(40)
-          .borderRadius(10)
-          .onChange((v: string) => { this.cdDate = v; })
-        Button('加')
-          .width(48)
-          .height(40)
-          .fontSize(13)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.addCountdownQuick(); })
-      }
-      .width('100%')
-      ForEach(this.countdowns, (item: CountdownItem, i: number) => {
-        Text(`${item.date}  ${item.title}`)
-          .fontSize(12)
-          .fontColor('#3a3a40')
-          .width('100%')
-          .padding(8)
-          .borderRadius(8)
-          .backgroundColor('#F7F7FA')
-          .onClick(() => { this.deleteCountdown(item.id); })
-      }, (item: CountdownItem, i: number) => `${item.id}-${item.date}`)
-
-      Row({ space: 8 }) {
-        Text(`共 ${this.flashTotal} 张闪卡`)
-          .fontSize(12)
-          .fontColor('#5c6270')
-          .layoutWeight(1)
-        Button('抽一张')
-          .height(36)
-          .fontSize(12)
-          .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
-          .onClick(() => { void this.nextFlashcard(); })
-      }
-      .width('100%')
-      if (this.flashQ.length > 0) {
-        Column({ space: 8 }) {
-          Text(this.flashQ).fontSize(13).fontColor('#1f2328').width('100%')
-          if (this.flashReveal) {
-            Text(this.flashA).fontSize(13).fontColor('#5c6270').width('100%')
-          } else {
-            Button('显示答案')
-              .height(34)
-              .fontSize(12)
-              .backgroundColor('#FBE9EC')
-              .fontColor('#c8546a')
-              .onClick(() => { this.flashReveal = true; })
-          }
+          })
         }
-        .width('100%')
-        .padding(10)
-        .borderRadius(10)
-        .backgroundColor('#F7F7FA')
-        .alignItems(HorizontalAlign.Start)
       }
-
-      }
-
-      if (this.settingsPage === 'notice') {
-      if (this.notices.length > 0) {
-        Text('公告')
-          .fontSize(13)
-          .fontWeight(500)
-          .width('100%')
-        ForEach(this.notices, (notice: NoticeItem) => {
-          Column({ space: 2 }) {
-            Text(notice.title).fontSize(14).width('100%')
-            Text(notice.body)
-              .fontSize(12)
-              .fontColor('#8a8f98')
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor('#F7F7FA')
-        }, (notice: NoticeItem) => `${notice.id}`)
-      }
-      }
-
-      if (this.message.length > 0) {
-        Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
-      }
-      }
-      .padding(16)
       .width('100%')
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor('#F7F7FA')
+      .alignItems(HorizontalAlign.Start)
+
+      // 教务通知（桌面端同步下发，手机端只读）
+      Column({ space: 6 }) {
+        Text('教务通知').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        if (this.campusNotices.length === 0) {
+          Text('还没有教务通知。先在电脑端把教务通知同步到账号，这里就会出现。')
+            .fontSize(12).fontColor('#9a9aa2').width('100%')
+        } else {
+          ForEach(this.campusNotices, (n: CampusNoticeRow) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(n.title)
+                  .fontSize(13).fontColor('#1f2328').width('100%')
+                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (n.publishedAt.length > 0) {
+                  Text(n.publishedAt).fontSize(11).fontColor('#8a8f98')
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor(Color.White)
+            .alignItems(VerticalAlign.Top)
+          })
+        }
+      }
+      .width('100%')
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor('#F7F7FA')
+      .alignItems(HorizontalAlign.Start)
+
+      // iCourse（占位）
+      Column({ space: 4 }) {
+        Text('iCourse 课程资源').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        Text('课程视频与课件资源，接入后可从手机端直接查看。')
+          .fontSize(12).fontColor('#8a8f98').width('100%')
+        Text('尚未接入，后续通过电脑端同步或服务端代理开放。')
+          .fontSize(11).fontColor('#9a9aa2').width('100%')
+      }
+      .width('100%')
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor('#F7F7FA')
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .height('100%')
-    .scrollBar(BarState.Off)
-    .align(Alignment.TopStart)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsSyncPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('服务器与同步')
+
+  Button(this.syncing ? '同步中…' : '同步日程到云端')
+    .height(40)
+    .width('100%')
+    .backgroundColor('#eeeeee')
+    .fontColor('#2b2f36')
+    .onClick(() => { void this.doSync(); })
+
+  Text('服务器地址')
+    .fontSize(13)
+    .fontWeight(500)
+    .width('100%')
+  TextInput({ text: this.serverUrl, placeholder: 'https://43.108.99.38.sslip.io' })
+    .height(40)
+    .width('100%')
+    .borderRadius(10)
+    .onChange((value: string) => { this.serverUrl = value; })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsAiPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('AI 接口')
+
+  Text('AI 接口（OpenAI 兼容，可以存多组，聊天页顶部切换）')
+    .fontSize(13)
+    .fontWeight(500)
+    .width('100%')
+
+  ForEach(this.aiProfiles, (p: AiProfile, i: number) => {
+    Row({ space: 8 }) {
+      Column({ space: 2 }) {
+        Text(p.name).fontSize(14).fontColor('#1f2328').width('100%')
+        Text(p.model.length > 0 ? p.model : '未填模型')
+          .fontSize(11)
+          .fontColor('#9a9aa2')
+          .maxLines(1)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      if (p.name === this.aiActive) {
+        Text('当前').fontSize(11).fontColor('#c8546a')
+      }
+      Text('编辑')
+        .fontSize(12)
+        .fontColor('#5c6270')
+        .padding(4)
+        .onClick(() => { this.pickAiProfile(i); })
+      Text('删除')
+        .fontSize(12)
+        .fontColor('#c8546a')
+        .padding(4)
+        .onClick(() => { void this.deleteAiProfile(i); })
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(10)
+    .backgroundColor('#F7F7FA')
+  }, (p: AiProfile, i: number) => `${i}-${p.name}`)
+
+  Button('＋ 新增一组接口')
+    .height(36)
+    .width('100%')
+    .backgroundColor('#F2F2F4')
+    .fontColor('#2b2f36')
+    .onClick(() => { this.newAiProfile(); })
+
+  if (this.aiEditIndex !== -1) {
+    Text('正在编辑（改完点下面的保存）')
+      .fontSize(11)
+      .fontColor('#8a8f98')
+      .width('100%')
+    TextInput({ text: this.aiName, placeholder: '名字，如「DeepSeek」' })
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.aiName = value; })
+    TextInput({ text: this.aiBase, placeholder: '接口地址，如 https://api.deepseek.com/v1' })
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.aiBase = value; })
+    TextInput({ text: this.aiModel, placeholder: '模型名，如 deepseek-chat' })
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.aiModel = value; })
+    TextInput({ text: this.aiKey, placeholder: 'API Key' })
+      .type(InputType.Password)
+      .height(40)
+      .width('100%')
+      .borderRadius(10)
+      .onChange((value: string) => { this.aiKey = value; })
+    Button('保存这组接口')
+      .height(40)
+      .width('100%')
+      .backgroundColor('#eeeeee')
+      .fontColor('#2b2f36')
+      .onClick(() => { void this.saveAi(); })
+  }
+
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsToolsPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('AI 工具权限')
+
+  Row({ space: 10 }) {
+    Column({ space: 2 }) {
+      Text('允许 AI 调用工具').fontSize(13).fontWeight(500).fontColor('#1f2328')
+      Text('关掉就只聊天，不动你的日程和设置').fontSize(11).fontColor('#8a8f98')
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
+    Toggle({ type: ToggleType.Switch, isOn: this.aiToolsOn })
+      .selectedColor('#c8546a')
+      .onChange((on: boolean) => { void this.setToolsOn(on); })
+  }
+  .width('100%')
+
+  if (this.aiToolsOn) {
+    Column({ space: 4 }) {
+      ForEach(PHONE_TOOL_NAMES, (name: string, i: number) => {
+        Row({ space: 8 }) {
+          Text(TOOL_LABELS[i])
+            .fontSize(12)
+            .fontColor('#3a3a40')
+            .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.toolOn[i] === true })
+            .selectedColor('#c8546a')
+            .onChange((on: boolean) => { void this.setToolOn(i, on); })
+        }
+        .width('100%')
+        .padding({ top: 2, bottom: 2 })
+      }, (name: string) => name)
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(10)
+    .backgroundColor('#F7F7FA')
+    }
+  }
+  .width('100%')
+  .alignItems(HorizontalAlign.Start)
+}
+
+  @Builder
+  settingsMailPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('邮件')
+
+      // 摘要行：已配置 / 未配置，点「配置 / 编辑」才展开表单
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
+            .fontSize(14)
+            .fontColor('#1f2328')
+            .width('100%')
+          Text(this.mailAddress.length > 0
+            ? `SMTP ${this.mailSmtpHost}:${this.mailSmtpPort} · IMAP ${this.mailImapHost}:${this.mailImapPort}`
+            : '填邮箱地址 + 授权码，服务器地址可自动填')
+            .fontSize(11)
+            .fontColor('#9a9aa2')
+            .maxLines(2)
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        if (!this.mailEdit) {
+          Text(this.mailAddress.length > 0 ? '编辑' : '配置')
+            .fontSize(12)
+            .fontColor('#c8546a')
+            .padding(4)
+            .onClick(() => { this.mailEdit = true; })
+        }
+      }
+      .width('100%')
+      .padding(10)
+      .borderRadius(10)
+      .backgroundColor('#F7F7FA')
+
+      // 已配置且非编辑态：动作按钮 + 收件箱预览
+      if (!this.mailEdit && this.mailAddress.length > 0) {
+        Row({ space: 8 }) {
+          Button(this.mailBusy ? '处理中…' : '发测试')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(12)
+            .backgroundColor('#eeeeee')
+            .fontColor('#2b2f36')
+            .onClick(() => { void this.testMail(); })
+          Button(this.mailBusy ? '处理中…' : '收件箱')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(12)
+            .backgroundColor('#eeeeee')
+            .fontColor('#2b2f36')
+            .onClick(() => { void this.previewInbox(); })
+        }
+        .width('100%')
+        if (this.inboxList.length > 0) {
+          ForEach(this.inboxList, (h: MailHeader) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(h.subject.length > 0 ? h.subject : '（无主题）')
+                  .fontSize(12)
+                  .fontColor('#1f2328')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                Text(h.from)
+                  .fontSize(11)
+                  .fontColor('#9a9aa2')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+              Text(h.date.length > 16 ? h.date.substring(0, 16) : h.date)
+                .fontSize(10)
+                .fontColor('#b9bcc4')
+            }
+            .width('100%')
+            .padding(8)
+            .borderRadius(8)
+            .backgroundColor('#F7F7FA')
+            .onClick(() => { void this.openMail(h.index); })
+          }, (h: MailHeader) => `${h.index}`)
+        }
+        if (this.inboxDetail.length > 0) {
+          Text(this.inboxDetail)
+            .fontSize(12)
+            .fontColor('#3a3a40')
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#F7F7FA')
+        }
+      }
+
+      // 编辑态：输入表单
+      if (this.mailEdit) {
+        TextInput({ text: this.mailAddress, placeholder: '邮箱地址，如 xxx@qq.com' })
+          .height(40)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.mailAddress = v; })
+        TextInput({ text: this.mailAuth, placeholder: '授权码（QQ/163 不是登录密码）' })
+          .type(InputType.Password)
+          .height(40)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.mailAuth = v; })
+        Row({ space: 8 }) {
+          Text('QQ / 163 / 复旦 / Gmail 可一键填服务器')
+            .fontSize(11)
+            .fontColor('#8a8f98')
+            .layoutWeight(1)
+          Button('自动填服务器')
+            .height(32)
+            .fontSize(12)
+            .backgroundColor('#FBE9EC')
+            .fontColor('#c8546a')
+            .onClick(() => { this.applyMailPreset(); })
+        }
+        .width('100%')
+        Row({ space: 8 }) {
+          TextInput({ text: this.mailSmtpHost, placeholder: 'SMTP 服务器' })
+            .layoutWeight(1)
+            .height(40)
+            .borderRadius(10)
+            .onChange((v: string) => { this.mailSmtpHost = v; })
+          TextInput({ text: this.mailSmtpPort, placeholder: '465' })
+            .width(70)
+            .height(40)
+            .borderRadius(10)
+            .onChange((v: string) => { this.mailSmtpPort = v; })
+        }
+        .width('100%')
+        Row({ space: 8 }) {
+          TextInput({ text: this.mailImapHost, placeholder: 'IMAP 服务器' })
+            .layoutWeight(1)
+            .height(40)
+            .borderRadius(10)
+            .onChange((v: string) => { this.mailImapHost = v; })
+          TextInput({ text: this.mailImapPort, placeholder: '993' })
+            .width(70)
+            .height(40)
+            .borderRadius(10)
+            .onChange((v: string) => { this.mailImapPort = v; })
+        }
+        .width('100%')
+        Row({ space: 8 }) {
+          Button('保存邮箱')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(12)
+            .backgroundColor('#c8546a')
+            .fontColor(Color.White)
+            .onClick(() => { void this.saveMail(); })
+          Button('取消')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(12)
+            .backgroundColor('#eeeeee')
+            .fontColor('#2b2f36')
+            .onClick(() => { this.mailEdit = false; })
+        }
+        .width('100%')
+      }
+
+      Text('写信请到首页左上角 ✉ 打开邮箱页（收件箱 / 发件箱 / 写信都在那里）')
+        .fontSize(11)
+        .fontColor('#8a8f98')
+        .width('100%')
+        .padding(10)
+        .borderRadius(10)
+        .backgroundColor('#F7F7FA')
+
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsMiniPage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('小工具')
+
+  Text('小工具（备忘 / 倒计时 / 闪卡）')
+    .fontSize(13)
+    .fontWeight(500)
+    .width('100%')
+  Row({ space: 8 }) {
+    TextInput({ text: this.memoDraft, placeholder: '记一条备忘…' })
+      .layoutWeight(1)
+      .height(40)
+      .borderRadius(10)
+      .onChange((v: string) => { this.memoDraft = v; })
+    Button('记')
+      .width(56)
+      .height(40)
+      .fontSize(13)
+      .backgroundColor('#eeeeee')
+      .fontColor('#2b2f36')
+      .onClick(() => { void this.addMemoQuick(); })
+  }
+  .width('100%')
+  ForEach(this.memos, (item: MemoItem, i: number) => {
+    Text(item.body)
+      .fontSize(12)
+      .fontColor('#3a3a40')
+      .width('100%')
+      .padding(8)
+      .borderRadius(8)
+      .backgroundColor('#F7F7FA')
+      .onClick(() => { this.deleteMemo(item.id); })
+  }, (item: MemoItem, i: number) => `${item.id}-${item.body.length}`)
+
+  Row({ space: 8 }) {
+    TextInput({ text: this.cdTitle, placeholder: '倒计时名称' })
+      .layoutWeight(1)
+      .height(40)
+      .borderRadius(10)
+      .onChange((v: string) => { this.cdTitle = v; })
+    TextInput({ text: this.cdDate, placeholder: 'YYYY-MM-DD' })
+      .width(120)
+      .height(40)
+      .borderRadius(10)
+      .onChange((v: string) => { this.cdDate = v; })
+    Button('加')
+      .width(48)
+      .height(40)
+      .fontSize(13)
+      .backgroundColor('#eeeeee')
+      .fontColor('#2b2f36')
+      .onClick(() => { void this.addCountdownQuick(); })
+  }
+  .width('100%')
+  ForEach(this.countdowns, (item: CountdownItem, i: number) => {
+    Text(`${item.date}  ${item.title}`)
+      .fontSize(12)
+      .fontColor('#3a3a40')
+      .width('100%')
+      .padding(8)
+      .borderRadius(8)
+      .backgroundColor('#F7F7FA')
+      .onClick(() => { this.deleteCountdown(item.id); })
+  }, (item: CountdownItem, i: number) => `${item.id}-${item.date}`)
+
+  Row({ space: 8 }) {
+    Text(`共 ${this.flashTotal} 张闪卡`)
+      .fontSize(12)
+      .fontColor('#5c6270')
+      .layoutWeight(1)
+    Button('抽一张')
+      .height(36)
+      .fontSize(12)
+      .backgroundColor('#eeeeee')
+      .fontColor('#2b2f36')
+      .onClick(() => { void this.nextFlashcard(); })
+  }
+  .width('100%')
+  if (this.flashQ.length > 0) {
+    Column({ space: 8 }) {
+      Text(this.flashQ).fontSize(13).fontColor('#1f2328').width('100%')
+      if (this.flashReveal) {
+        Text(this.flashA).fontSize(13).fontColor('#5c6270').width('100%')
+      } else {
+        Button('显示答案')
+          .height(34)
+          .fontSize(12)
+          .backgroundColor('#FBE9EC')
+          .fontColor('#c8546a')
+          .onClick(() => { this.flashReveal = true; })
+      }
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(10)
+    .backgroundColor('#F7F7FA')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  settingsNoticePage() {
+    Column({ space: 12 }) {
+      this.settingsHeader('公告')
+  if (this.notices.length > 0) {
+    ForEach(this.notices, (notice: NoticeItem) => {
+      Column({ space: 2 }) {
+        Text(notice.title).fontSize(14).width('100%')
+        Text(notice.body)
+          .fontSize(12)
+          .fontColor('#8a8f98')
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding(10)
+      .borderRadius(10)
+      .backgroundColor('#F7F7FA')
+    }, (notice: NoticeItem) => `${notice.id}`)
+    }
+  }
+  .width('100%')
+  .alignItems(HorizontalAlign.Start)
+}
+
+  /** 论文工具按钮（不走回调参数：按 feature 直接分派） */
+  @Builder
+  paperToolButton(label: string, feature: string) {
+    Text(this.hasFeature(feature) ? label : label + '·需订阅')
+      .fontSize(12)
+      .fontColor(this.hasFeature(feature) ? '#1f2328' : '#b9bcc4')
+      .layoutWeight(1)
+      .height(34)
+      .textAlign(TextAlign.Center)
+      .borderRadius(10)
+      .backgroundColor(Color.White)
+      .onClick(() => {
+        if (!this.hasFeature(feature)) {
+          this.message = label + '是订阅功能；现阶段服务器还没开放，上线后会按账号权益自动可用';
+          return;
+        }
+        if (feature === 'paper_check') {
+          void this.runCheck();
+        } else if (feature === 'paper_beautify') {
+          void this.runBeautify();
+        } else {
+          void this.runAiRate();
+        }
+      })
+  }
+
+  /** 论文工具：查重 / 美化 / AI 率（现阶段免费，但按 entitlement 显示，以后收费不用改客户端） */
+  @Builder
+  paperToolsRow() {
+    Row({ space: 8 }) {
+      this.paperToolButton('查重', 'paper_check')
+      this.paperToolButton('美化', 'paper_beautify')
+      this.paperToolButton('AI 率', 'ai_rate')
+    }
+    .width('100%')
   }
 
   @Builder
@@ -3894,6 +4650,54 @@ struct Index {
           .onClick(() => { void this.searchPapers(); })
       }
       .width('100%')
+
+      Row({ space: 8 }) {
+        Text('原文')
+          .fontSize(13)
+          .fontColor(this.paperToolMode === 'text' ? '#FFFFFF' : '#1f2328')
+          .layoutWeight(1)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.paperToolMode === 'text' ? '#c8546a' : '#F2F2F4')
+          .onClick(() => { this.paperToolMode = 'text'; })
+        Text('论文')
+          .fontSize(13)
+          .fontColor(this.paperToolMode === 'paper' ? '#FFFFFF' : '#1f2328')
+          .layoutWeight(1)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.paperToolMode === 'paper' ? '#c8546a' : '#F2F2F4')
+          .onClick(() => { this.paperToolMode = 'paper'; })
+      }
+      .width('100%')
+
+      if (this.paperToolMode === 'text') {
+        TextInput({ text: this.paperTitle, placeholder: '标题（可空）' })
+          .height(36)
+          .fontSize(13)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.paperTitle = v; })
+        TextArea({ text: this.paperText, placeholder: '粘贴论文正文（越长越准）' })
+          .height(140)
+          .fontSize(12)
+          .width('100%')
+          .borderRadius(10)
+          .onChange((v: string) => { this.paperText = v; })
+        this.paperToolsRow()
+        if (this.paperToolResult.length > 0) {
+          Text(this.paperToolResult)
+            .fontSize(12)
+            .fontColor('#3a3a40')
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#F7F7FA')
+            .copyOption(CopyOptions.LocalDevice)
+        }
+      }
 
       if (this.message.length > 0) {
         Text(this.message).fontSize(12).fontColor('#8a8f98').width('100%')
@@ -3948,6 +4752,7 @@ struct Index {
           this.paperAction('加入文献库', () => { void this.paperAddAction(); })
         }
         .width('100%')
+        this.paperToolsRow()
       }
     }
     .padding(16)

@@ -1,0 +1,20 @@
+      if (this.settingsPage === 'sync') {
+        this.settingsHeader('服务器与同步')
+
+      Button(this.syncing ? '同步中…' : '同步日程到云端')
+        .height(40)
+        .width('100%')
+        .backgroundColor('#eeeeee')
+        .fontColor('#2b2f36')
+        .onClick(() => { void this.doSync(); })
+
+      Text('服务器地址')
+        .fontSize(13)
+        .fontWeight(500)
+        .width('100%')
+      TextInput({ text: this.serverUrl, placeholder: 'https://43.108.99.38.sslip.io' })
+        .height(40)
+        .width('100%')
+        .borderRadius(10)
+        .onChange((value: string) => { this.serverUrl = value; })
+      }

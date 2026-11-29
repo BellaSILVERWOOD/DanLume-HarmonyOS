@@ -2,6 +2,9 @@
  * 多端同步客户端（鸿蒙）：POST /api/v1/sync
  * 契约见 `_开发文档.md` §13：稳定 uid、UTC ISO 的 updated_at、墓碑 deleted=true、后写胜出。
  * 游标存在 settings 的 `sync_cursor`（服务器回的 server_time）。
+ *
+ * 手机端只推日程（event），作业（homework）/ 教务通知（campus_notice）是桌面端推上来的，
+ * 这里只拉合并进本地表、不反向推。
  */
 import http from '@ohos.net.http';
 import { Db } from './Db';
@@ -38,15 +41,21 @@ export async function syncEvents(): Promise<string> {
     if (remote !== undefined) {
       for (const raw of remote) {
         const o = raw as Record<string, Object>;
-        if (`${o['kind'] ?? ''}` !== 'event') {
-          continue;
+        const kind = `${o['kind'] ?? ''}`;
+        const uid = `${o['uid'] ?? ''}`;
+        const payload = `${o['payload'] ?? '{}'}`;
+        const updatedAt = `${o['updated_at'] ?? ''}`;
+        const deleted = o['deleted'] === true;
+        if (kind === 'event') {
+          await Db.syncApplyEvent(uid, payload, updatedAt, deleted);
+          applied += 1;
+        } else if (kind === 'homework') {
+          await Db.syncApplyHomework(uid, payload, updatedAt, deleted);
+          applied += 1;
+        } else if (kind === 'campus_notice') {
+          await Db.syncApplyNotice(uid, payload, updatedAt, deleted);
+          applied += 1;
         }
-        await Db.syncApplyEvent(
-          `${o['uid'] ?? ''}`,
-          `${o['payload'] ?? '{}'}`,
-          `${o['updated_at'] ?? ''}`,
-          o['deleted'] === true);
-        applied += 1;
       }
     }
     if (serverTime.length > 0) {

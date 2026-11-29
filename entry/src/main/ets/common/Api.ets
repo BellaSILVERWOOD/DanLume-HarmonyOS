@@ -252,6 +252,7 @@ export class Api {
     await Db.setSetting('server_token', '');
     await Db.setSetting('server_refresh_token', '');
     await Db.setSetting('server_username', '');
+    await Db.setSetting('server_role', '');
   }
 
   /** 公告：公开接口，不需要令牌 */
@@ -1038,7 +1039,7 @@ export class Api {
       return out.join('\n');
     }
     if (name === 'mail_send') {
-      return await sendMail(textOf('to'), textOf('subject'), `${args['body'] ?? ''}`);
+      return await sendMail(textOf('to'), textOf('cc'), textOf('subject'), `${args['body'] ?? ''}`);
     }
     if (name === 'mail_inbox') {
       return await fetchInbox(numOf('limit', 5));
@@ -1180,6 +1181,15 @@ export class Api {
     }
     const message = (choices[0] as Record<string, Object>)['message'] as Record<string, Object>;
     return `${message['content'] ?? ''}`;
+  }
+
+  /** 论文美化：只重排结构、统一标点与标题层级，不改内容 */
+  static async beautifyPaper(title: string, text: string): Promise<string> {
+    const sys = '你是论文排版助手。只做结构和格式上的整理：给出层级清楚的标题（一到三级）、统一标点（中文用全角）、' +
+      '段落之间空一行、参考文献按 GB/T 7714 顺序编号；不要改写内容、不要增删事实、不要加新的参考文献。直接输出整理后的全文。';
+    const body = title.length > 0 ? `标题：${title}\n\n${text}` : text;
+    const clipped = body.length > 6000 ? body.substring(0, 6000) : body;
+    return await Api.chatOnce(sys, clipped);
   }
 
   static async paperSummary(title: string, abstractText: string): Promise<string> {

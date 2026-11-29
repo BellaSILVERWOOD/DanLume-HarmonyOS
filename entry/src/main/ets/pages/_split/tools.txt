@@ -1,0 +1,39 @@
+      if (this.settingsPage === 'tools') {
+        this.settingsHeader('AI 工具权限')
+
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('允许 AI 调用工具').fontSize(13).fontWeight(500).fontColor('#1f2328')
+          Text('关掉就只聊天，不动你的日程和设置').fontSize(11).fontColor('#8a8f98')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.aiToolsOn })
+          .selectedColor('#c8546a')
+          .onChange((on: boolean) => { void this.setToolsOn(on); })
+      }
+      .width('100%')
+
+      if (this.aiToolsOn) {
+        Column({ space: 4 }) {
+          ForEach(PHONE_TOOL_NAMES, (name: string, i: number) => {
+            Row({ space: 8 }) {
+              Text(TOOL_LABELS[i])
+                .fontSize(12)
+                .fontColor('#3a3a40')
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.toolOn[i] === true })
+                .selectedColor('#c8546a')
+                .onChange((on: boolean) => { void this.setToolOn(i, on); })
+            }
+            .width('100%')
+            .padding({ top: 2, bottom: 2 })
+          }, (name: string) => name)
+        }
+        .width('100%')
+        .padding(10)
+        .borderRadius(10)
+        .backgroundColor('#F7F7FA')
+      }
+
+      }

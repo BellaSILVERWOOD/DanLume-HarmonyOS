@@ -1,0 +1,8 @@
+  @Builder
+  meTab() {
+    // 设置页内容很长：必须包一层 Scroll，否则下面的「保存这组接口 / 邮件 / 小工具」点不到
+    Scroll() {
+      Column({ space: 12 }) {
+      if (this.message.length > 0) {
+        Text(this.message).fontSize(12).fontColor('#c8546a').width('100%')
+      }
