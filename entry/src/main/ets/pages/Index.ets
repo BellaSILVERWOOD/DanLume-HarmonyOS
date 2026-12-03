@@ -8,6 +8,7 @@ import { SchoolInfo, Entitlement, loadSchools, loadEntitlement } from '../common
 import { joinClass, leaveClass, syncClassEvents, saveClassEvent } from '../common/ClassCal';
 import { ClassEventRow } from '../common/Db';
 import { duplicateReport, aiRateReport } from '../common/PaperTools';
+import { SportScorePanel } from './SportScorePanel';
 import { parseMarkdown, MdBlock, MdKind, MdSpan } from '../common/Md';
 import common from '@ohos.app.ability.common';
 import reminderAgentManager from '@ohos.reminderAgentManager';
@@ -64,8 +65,7 @@ interface DayCell {
 @Entry
 @Component
 struct Index {
-  // 不能叫 tabIndex：和 CustomComponent 内置的 tabIndex 属性方法重名
-  @State currentTab: number = 0;
+  private tabsController: TabsController = new TabsController();
   @State today: string = Db.today();
   @State events: EventItem[] = [];
   // 每个标签页各自的输入内容，别共用一个 draft（会在页面之间串）
@@ -74,6 +74,12 @@ struct Index {
   @State chat: ChatLine[] = [];
   @State asking: boolean = false;
   @State accountName: string = '';
+  @State sportOpen: boolean = false;
+  @State sportCount: number = -1;
+  @State sportDate: string = '';
+  @State sportStatus: string = '';
+  private sportCacheKey: string = '';
+  private sportEpoch: number = 0;
   @State loginUser: string = '';
   @State loginPwd: string = '';
   @State message: string = '';
@@ -133,7 +139,7 @@ struct Index {
   @State classId: string = '';
   @State classRole: string = '';
   @State classDayRows: ClassEventRow[] = [];
-  @State classEditOpen: boolean = false;
+  @State editingClassEvent: boolean = false;
   @State classEditUid: string = '';
   @State classEditTitle: string = '';
   @State classEditDesc: string = '';
@@ -357,6 +363,7 @@ struct Index {
     this.editEnd = '10:00';
     this.editAllDay = false;
     this.editRemind = 10;
+    this.editingClassEvent = false;
     this.sheetOpen = true;
   }
 
@@ -369,11 +376,12 @@ struct Index {
     this.editEnd = row.end_time.length > 0 ? row.end_time : '10:00';
     this.editAllDay = row.start_time.length === 0;
     this.editRemind = row.remind_minutes;
+    this.editingClassEvent = false;
     this.sheetOpen = true;
   }
 
   cancelClassEdit(): void {
-    this.classEditOpen = false;
+    this.sheetOpen = false;
     this.classEditUid = '';
   }
 
@@ -878,7 +886,7 @@ struct Index {
       return;
     }
     this.today = date;
-    this.currentTab = 0;
+    this.tabsController.changeIndex(0);
     this.reloadToday();
   }
 
@@ -949,7 +957,8 @@ struct Index {
     this.classEditDate = this.selDate.length > 0 ? this.selDate : this.today;
     this.classEditStart = '15:00';
     this.classEditEnd = '16:00';
-    this.classEditOpen = true;
+    this.editingClassEvent = true;
+    this.sheetOpen = true;
   }
 
   editClassEvent(row: ClassEventRow): void {
@@ -959,7 +968,8 @@ struct Index {
     this.classEditDate = row.date;
     this.classEditStart = row.startTime;
     this.classEditEnd = row.endTime;
-    this.classEditOpen = true;
+    this.editingClassEvent = true;
+    this.sheetOpen = true;
   }
 
   async saveClassEdit(): Promise<void> {
@@ -979,7 +989,7 @@ struct Index {
       return;
     }
     this.message = await saveClassEvent(this.classId, row);
-    this.classEditOpen = false;
+    this.sheetOpen = false;
     await this.reloadClassDay();
   }
 
@@ -1014,7 +1024,7 @@ struct Index {
 
   async doDeleteClassEdit(row: ClassEventRow): Promise<void> {
     this.message = await saveClassEvent(this.classId, row);
-    this.classEditOpen = false;
+    this.sheetOpen = false;
     await this.reloadClassDay();
   }
 
@@ -1062,6 +1072,48 @@ struct Index {
 
   async reloadAccount(): Promise<void> {
     this.accountName = await Db.getSetting('server_username', '');
+    await this.reloadSport();
+  }
+
+  private async reloadSport(): Promise<void> {
+    const epoch = ++this.sportEpoch;
+    this.sportOpen = false;
+    this.sportCacheKey = '';
+    this.sportCount = -1;
+    this.sportDate = '';
+    this.sportStatus = '';
+    const name = this.accountName;
+    if (!name.length) return;
+    const server = await Db.getSetting('server_url', 'https://43.108.99.38.sslip.io');
+    const key = 'sport_attendance_v1:' + encodeURIComponent(server) + ':' + encodeURIComponent(name);
+    const cached = await Db.getSetting(key, '');
+    if (epoch !== this.sportEpoch || name !== this.accountName) return;
+    this.sportCacheKey = key;
+    const parts = cached.split('|');
+    if (parts.length === 2 && /^\d{1,5}$/.test(parts[0]) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(parts[1])) {
+      this.sportCount = Number(parts[0]);
+      this.sportDate = parts[1];
+    }
+  }
+
+  private async saveSport(count: number): Promise<void> {
+    const epoch = this.sportEpoch;
+    const key = this.sportCacheKey;
+    const now = new Date();
+    const date = Db.today() + ' ' + now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
+    if (key.length) await Db.setSetting(key, count.toString() + '|' + date);
+    if (this.sportEpoch !== epoch) return;
+    this.sportCount = count;
+    this.sportDate = date;
+    this.sportStatus = '';
+  }
+
+  onBackPress(): boolean {
+    if (this.sportOpen) {
+      this.sportOpen = false;
+      return true;
+    }
+    return false;
   }
 
   async reloadAi(): Promise<void> {
@@ -1409,7 +1461,9 @@ struct Index {
     this.aiBase = base;
     this.aiModel = model;
     this.aiName = name;
+    const previousServer = await Db.getSetting('server_url', 'https://43.108.99.38.sslip.io');
     await Db.setSetting('server_url', server);
+    if (previousServer !== server) await this.reloadSport();
 
     const list: AiProfile[] = [];
     for (const p of this.aiProfiles) {
@@ -1770,6 +1824,7 @@ struct Index {
     try {
       const result = await Api.login(user, pwd);
       this.accountName = result.username;
+      await this.reloadSport();
       this.message = `已登录 ${result.username}`;
       this.loginPwd = '';
     } catch (err) {
@@ -1780,6 +1835,7 @@ struct Index {
   async doLogout(): Promise<void> {
     await Api.logout();
     this.accountName = '';
+    await this.reloadSport();
     this.loginUser = '';
     this.message = '已退出登录';
   }
@@ -1990,7 +2046,7 @@ struct Index {
     this.chatDraft = `请帮我读一下这篇论文，并回答我的问题：\n标题：${item.title}\n作者：${item.authors}\n链接：${item.url}\n摘要：${item.summary}\n\n（我的问题：）`;
     this.chat = [];
     this.chatSessionId = 0;
-    this.currentTab = 3;
+    this.tabsController.changeIndex(3);
     this.message = '已放到梅子输入框';
   }
 
@@ -2606,6 +2662,16 @@ struct Index {
       }
       .width('100%')
 
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.sportCount >= 0 ? `体育刷锻 · ${this.sportCount} 次` : '体育刷锻')
+            .fontSize(15).fontWeight(500)
+          Text([this.sportStatus, this.sportDate.length ? '更新于 ' + this.sportDate : '课外活动考勤'].filter((s: string): boolean => s.length > 0).join(' · '))
+            .fontSize(12).fontColor('#5c6270')
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Button('查询').height(32).fontSize(14).onClick(() => { this.sportOpen = true; })
+      }.width('100%').onClick(() => { this.sportOpen = true; })
+
       Row({ space: 10 }) {
         Text('番茄钟').fontSize(13).fontColor('#5c6270')
         Text(this.pomoOn ? this.pomoText() : '25:00')
@@ -2860,7 +2926,7 @@ struct Index {
       .padding({ left: 12, right: 12, top: 9, bottom: 9 })
       .borderRadius(8)
       .onClick(() => {
-        this.currentTab = 4;
+        this.tabsController.changeIndex(4);
         this.message = '在「我的」里新增 / 修改接口';
       })
     }
@@ -3153,7 +3219,7 @@ struct Index {
       .borderRadius(8)
       .onClick(() => {
         this.mailOpen = false;
-        this.currentTab = 4;
+        this.tabsController.changeIndex(4);
         this.settingsPage = 'mail';
       })
     }
@@ -3216,7 +3282,7 @@ struct Index {
       .onClick(() => {
         this.mailDrawerOpen = false;
         this.mailOpen = false;
-        this.currentTab = 4;
+        this.tabsController.changeIndex(4);
         this.settingsPage = 'mail';
       })
     }
@@ -5225,9 +5291,18 @@ struct Index {
     .backgroundColor('#F2F3F5')
   }
 
+  @Builder
+  activeEventSheet() {
+    if (this.editingClassEvent) {
+      this.classEventSheet()
+    } else {
+      this.eventSheet()
+    }
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      Tabs({ index: this.currentTab }) {
+      Tabs({ controller: this.tabsController }) {
       TabContent() { this.todayTab() }.tabBar('首页')
       TabContent() { this.calendarTab() }.tabBar('日历')
       TabContent() { this.literatureTab() }.tabBar('文献')
@@ -5235,7 +5310,6 @@ struct Index {
       TabContent() { this.meTab() }.tabBar('我的')
     }
     .onChange((index: number) => {
-      this.currentTab = index;
       // 提示是三个标签页共用的：切页时清掉，免得「登录失败」跑到「今日」上
       this.message = '';
       if (index === 1) {
@@ -5245,16 +5319,6 @@ struct Index {
     })
     .barPosition(BarPosition.End)
     .backgroundColor(Color.White)
-    .bindSheet($$this.sheetOpen, this.eventSheet, {
-      height: SheetSize.LARGE,
-      dragBar: false,
-      showClose: false,
-    })
-    .bindSheet($$this.classEditOpen, this.classEventSheet, {
-      height: SheetSize.MEDIUM,
-      dragBar: false,
-      showClose: false,
-    })
     .width('100%')
     .height('100%')
 
@@ -5275,8 +5339,20 @@ struct Index {
       if (this.mailOpen) {
         this.mailPage()
       }
+      if (this.sportOpen) {
+        SportScorePanel({
+          onClose: () => { this.sportOpen = false; },
+          onResult: (count: number): Promise<void> => this.saveSport(count),
+          onStatus: (status: string): void => { this.sportStatus = status; }
+        })
+      }
     }
     .width('100%')
     .height('100%')
+    .bindSheet($$this.sheetOpen, this.activeEventSheet, {
+      height: this.editingClassEvent ? SheetSize.MEDIUM : SheetSize.LARGE,
+      dragBar: false,
+      showClose: false,
+    })
   }
 }
