@@ -452,8 +452,9 @@ export async function importDlpk(context: common.UIAbilityContext): Promise<stri
   let skipped = 0;
   const store = await relationalStore.getRdbStore(context, config);
   try {
-    const rows = await store.querySql(
-      'SELECT title, description, date, start_time, end_time, remind_minutes, color, done FROM events');
+    const rows = await store.querySql('SELECT * FROM events');
+    const optionalText = (column: string): string =>
+      rows.columnNames.includes(column) ? rows.getString(rows.getColumnIndex(column)) : '';
     while (rows.goToNextRow()) {
       const title = `${rows.getString(rows.getColumnIndex('title')) ?? ''}`.trim();
       const date = `${rows.getString(rows.getColumnIndex('date')) ?? ''}`;
@@ -476,6 +477,10 @@ export async function importDlpk(context: common.UIAbilityContext): Promise<stri
         color: `${rows.getString(rows.getColumnIndex('color')) ?? ''}`,
         done: rows.getLong(rows.getColumnIndex('done')) === 1,
         reminder_id: 0,
+        repeat: optionalText('repeat'),
+        repeat_until: optionalText('repeat_until'),
+        done_dates: optionalText('done_dates'),
+        repeat_skip: optionalText('repeat_skip'),
       };
       await Db.insertEventRow(row);
       imported += 1;

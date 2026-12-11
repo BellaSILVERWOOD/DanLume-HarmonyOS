@@ -152,9 +152,9 @@ export function toolSpecs(): Object[] {
   list.push(spec('library_open', '打开学校图书馆网站（不需要参数）。', obj({}, [])));
 
   // 设置 / 帮助
-  list.push(spec('setting_get', '读取本地设置项的值。',
+  list.push(spec('setting_get', '读取显示偏好：ai_model / ai_active / school_id。',
     obj({ 'key': str('设置键名') }, ['key'])));
-  list.push(spec('setting_set', '写入本地设置项（只允许 ai_ / server_ / mail_ 前缀）。',
+  list.push(spec('setting_set', '更新显示偏好：ai_model / ai_active / school_id。需要用户授权。',
     obj({ 'key': str('设置键名'), 'value': str('值') }, ['key', 'value'])));
   list.push(spec('tool_help', '列出手机端现在有哪些工具、各自是干什么的。', obj({}, [])));
 

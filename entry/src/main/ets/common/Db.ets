@@ -18,6 +18,11 @@ const STORE_CONFIG: relationalStore.StoreConfig = {
 };
 
 export interface EventRow {
+  seriesDate?: string;
+  repeat?: string;
+  repeat_until?: string;
+  done_dates?: string;
+  repeat_skip?: string;
   id: number;
   title: string;
   description: string;
@@ -54,6 +59,7 @@ export interface MemoryRow {
 
 /** 我的文献库里的一篇 */
 export interface PaperRow {
+  project: string;
   id: number;
   title: string;
   authors: string;
@@ -71,6 +77,18 @@ export interface PaperRow {
 export interface MemoItem {
   id: number;
   body: string;
+}
+
+export interface StudentContact {
+  id: number;
+  name: string;
+  title: string;
+  email: string;
+  phone: string;
+  wechat: string;
+  qq: string;
+  extra: string;
+  note: string;
 }
 
 /** 倒计时（带 id） */
@@ -121,6 +139,8 @@ export interface CampusNoticeRow {
 
 /** 新建日程的入参（ArkTS 不允许把对象字面量直接当类型，必须显式声明） */
 export interface NewEventInput {
+  repeat?: string;
+  repeat_until?: string;
   title: string;
   date: string;
   start_time?: string;
@@ -130,6 +150,11 @@ export interface NewEventInput {
 }
 
 const SCHEMA: string[] = [
+  `CREATE TABLE IF NOT EXISTS student_contacts (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+     email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', wechat TEXT NOT NULL DEFAULT '',
+     qq TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`,
   `CREATE TABLE IF NOT EXISTS events (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,6 +170,7 @@ const SCHEMA: string[] = [
      repeat TEXT NOT NULL DEFAULT '',
      repeat_until TEXT NOT NULL DEFAULT '',
      done_dates TEXT NOT NULL DEFAULT '',
+     repeat_skip TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT '',
      reminder_id INTEGER NOT NULL DEFAULT 0,
      uid TEXT NOT NULL DEFAULT '',
@@ -214,6 +240,7 @@ const SCHEMA: string[] = [
      stars INTEGER NOT NULL DEFAULT 0,
      color TEXT NOT NULL DEFAULT '',
      file_path TEXT NOT NULL DEFAULT '',
+     project TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT '',
      updated_at TEXT NOT NULL DEFAULT ''
    )`,
@@ -241,6 +268,33 @@ const SCHEMA: string[] = [
 
 let store: relationalStore.RdbStore | null = null;
 
+export function repeatRule(value: string): string {
+  const aliases: Record<string, string> = {
+    'daily':'daily','day':'daily','每天':'daily','每日':'daily',
+    'weekly':'weekly','week':'weekly','每周':'weekly','每星期':'weekly',
+    'monthly':'monthly','month':'monthly','每月':'monthly',
+    'yearly':'yearly','year':'yearly','每年':'yearly'
+  };
+  return aliases[value.trim().toLowerCase()] ?? '';
+}
+
+// 日历只展开屏幕上的日期区间。系列仍只有一条母记录，按次完成、跳过和截止日均按桌面格式读取。
+const OCCURRENCES = `WITH RECURSIVE days(day) AS (
+  SELECT ?1 UNION ALL SELECT date(day,'+1 day') FROM days WHERE day < ?2
+)
+SELECT e.id,e.title,e.description,d.day AS date,e.date AS series_date,e.start_time,e.end_time,
+       e.remind_minutes,e.color,e.reminder_id,e.repeat,e.repeat_until,e.done_dates,
+       CASE WHEN e.repeat='' THEN e.done ELSE e.done OR e.done_dates='*'
+              OR instr(','||e.done_dates||',', ','||d.day||',')>0 END AS done
+FROM events e JOIN days d ON
+     (e.date=d.day OR (e.repeat<>'' AND e.date<d.day AND
+       (e.repeat='daily' OR (e.repeat='weekly' AND strftime('%w',e.date)=strftime('%w',d.day))
+        OR (e.repeat='monthly' AND substr(e.date,9,2)=substr(d.day,9,2))
+        OR (e.repeat='yearly' AND substr(e.date,6,5)=substr(d.day,6,5)))))
+WHERE e.deleted=0 AND (e.repeat='' OR ((e.repeat_until='' OR d.day<=e.repeat_until)
+      AND instr(','||e.repeat_skip||',', ','||d.day||',')=0))
+ORDER BY d.day,e.start_time,e.id`;
+
 export class Db {
   /** 第一次调用时建库建表；之后复用同一个连接 */
   static async init(context: common.UIAbilityContext): Promise<void> {
@@ -263,7 +317,7 @@ export class Db {
       have.push(rows.getString(rows.getColumnIndex('name')));
     }
     rows.close();
-    const wanted: string[] = ['reminder_id', 'uid', 'updated_at', 'deleted'];
+    const wanted: string[] = ['reminder_id', 'uid', 'updated_at', 'deleted', 'repeat_skip'];
     for (const name of wanted) {
       if (!have.includes(name)) {
         if (name === 'reminder_id') {
@@ -284,6 +338,9 @@ export class Db {
     pr.close();
     if (paperCols.length > 0 && !paperCols.includes('file_path')) {
       await db.executeSql("ALTER TABLE papers ADD COLUMN file_path TEXT NOT NULL DEFAULT ''");
+    }
+    if (!paperCols.includes('project')) {
+      await db.executeSql("ALTER TABLE papers ADD COLUMN project TEXT NOT NULL DEFAULT ''");
     }
     const missing = await db.querySql(`SELECT id FROM events WHERE uid = '' OR uid IS NULL`);
     const ids: number[] = [];
@@ -332,45 +389,31 @@ export class Db {
     );
   }
 
+  static async snapshot(name: string): Promise<void> {
+    await Db.need().backup(name);
+  }
+
   // ---------------------------------------------------------------- 日程
   static async eventsOn(date: string): Promise<EventRow[]> {
-    const predicates = new relationalStore.RdbPredicates('events');
-    predicates.equalTo('date', date).and().equalTo('deleted', 0).orderByAsc('start_time');
-    const rows = await Db.need().query(predicates, [
-      'id', 'title', 'description', 'date', 'start_time', 'end_time',
-      'remind_minutes', 'color', 'done', 'reminder_id',
-    ]);
-    const out: EventRow[] = [];
-    while (rows.goToNextRow()) {
-      out.push({
-        id: rows.getLong(rows.getColumnIndex('id')),
-        title: rows.getString(rows.getColumnIndex('title')),
-        description: rows.getString(rows.getColumnIndex('description')),
-        date: rows.getString(rows.getColumnIndex('date')),
-        start_time: rows.getString(rows.getColumnIndex('start_time')),
-        end_time: rows.getString(rows.getColumnIndex('end_time')),
-        remind_minutes: rows.getLong(rows.getColumnIndex('remind_minutes')),
-        color: rows.getString(rows.getColumnIndex('color')),
-        done: rows.getLong(rows.getColumnIndex('done')) === 1,
-        reminder_id: rows.getLong(rows.getColumnIndex('reminder_id')),
-      });
-    }
-    rows.close();
-    return out;
+    return await Db.eventsBetween(date, date);
   }
 
   /** 某个月的全部日程（month = "YYYY-MM"），日历页用 */
   static async eventsInMonth(month: string): Promise<EventRow[]> {
-    const predicates = new relationalStore.RdbPredicates('events');
-    predicates.like('date', `${month}-%`).and().equalTo('deleted', 0).orderByAsc('date');
-    const rows = await Db.need().query(predicates, [
-      'id', 'title', 'description', 'date', 'start_time', 'end_time',
-      'remind_minutes', 'color', 'done', 'reminder_id',
-    ]);
+    const last = new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate();
+    return await Db.eventsBetween(month + '-01', month + '-' + last);
+  }
+
+  static async eventsBetween(first: string, last: string): Promise<EventRow[]> {
+    const rows = await Db.need().querySql(OCCURRENCES, [first, last]);
     const out: EventRow[] = [];
     while (rows.goToNextRow()) {
       out.push({
         id: rows.getLong(rows.getColumnIndex('id')),
+        seriesDate: rows.getString(rows.getColumnIndex('series_date')),
+        repeat: rows.getString(rows.getColumnIndex('repeat')),
+        repeat_until: rows.getString(rows.getColumnIndex('repeat_until')),
+        done_dates: rows.getString(rows.getColumnIndex('done_dates')),
         title: rows.getString(rows.getColumnIndex('title')),
         description: rows.getString(rows.getColumnIndex('description')),
         date: rows.getString(rows.getColumnIndex('date')),
@@ -397,8 +440,8 @@ export class Db {
       remind_minutes: 10,
       color: input.color ?? '',
       done: 0,
-      repeat: '',
-      repeat_until: '',
+      repeat: input.repeat ?? '',
+      repeat_until: input.repeat_until ?? '',
       done_dates: '',
       created_at: Db.stamp(),
       uid: uid,
@@ -429,10 +472,11 @@ export class Db {
       end_time: row.end_time,
       remind_minutes: row.remind_minutes,
       color: row.color,
-      done: row.done ? 1 : 0,
-      repeat: '',
-      repeat_until: '',
-      done_dates: '',
+      done: row.done && (!row.repeat || !!row.done_dates) ? 1 : 0,
+      repeat: repeatRule(row.repeat ?? ''),
+      repeat_until: row.repeat_until ?? '',
+      done_dates: row.done_dates || (row.repeat && row.done ? row.date : ''),
+      repeat_skip: row.repeat_skip ?? '',
       created_at: Db.stamp(),
       uid: `e_${Date.now()}_${Math.floor(Math.random() * 100000)}`,
       updated_at: Db.isoNow(),
@@ -446,7 +490,7 @@ export class Db {
   static async syncExport(since: string): Promise<Object[]> {
     const out: Object[] = [];
     const rows = await Db.need().querySql(
-      'SELECT uid, title, description, date, start_time, end_time, remind_minutes, color, done, updated_at, deleted ' +
+      'SELECT uid, title, description, date, start_time, end_time, remind_minutes, color, done, updated_at, deleted, repeat, repeat_until, done_dates, repeat_skip ' +
       'FROM events WHERE updated_at > ?', [since]);
     while (rows.goToNextRow()) {
       const payload: Record<string, Object> = {
@@ -458,6 +502,10 @@ export class Db {
         'remind_minutes': rows.getLong(6),
         'color': rows.getString(7),
         'done': rows.getLong(8) === 1,
+        'repeat': rows.getString(11),
+        'repeat_until': rows.getString(12),
+        'done_dates': rows.getString(13),
+        'repeat_skip': rows.getString(14),
       };
       const item: Record<string, Object> = {
         'kind': 'event',
@@ -510,6 +558,10 @@ export class Db {
     const end = `${payload['end_time'] ?? ''}`;
     const remind = parseInt(`${payload['remind_minutes'] ?? '10'}`, 10);
     const color = `${payload['color'] ?? ''}`;
+    const repeat = typeof payload['repeat'] === 'string' ? repeatRule(String(payload['repeat'])) : undefined;
+    const until = payload['repeat_until'] as string | undefined;
+    const completed = payload['done_dates'] as string | undefined;
+    const skipped = payload['repeat_skip'] as string | undefined;
     const done = payload['done'] === true || `${payload['done'] ?? ''}` === 'true';
     if (date.length === 0) {
       return;
@@ -517,9 +569,10 @@ export class Db {
     if (id > 0) {
       await Db.need().executeSql(
         'UPDATE events SET title = ?, description = ?, date = ?, start_time = ?, end_time = ?, ' +
-        'remind_minutes = ?, color = ?, done = ?, deleted = 0, updated_at = ? WHERE id = ?',
+        'remind_minutes = ?, color = ?, done = ?, repeat=coalesce(?,repeat), repeat_until=coalesce(?,repeat_until), ' +
+        'done_dates=coalesce(?,done_dates), repeat_skip=coalesce(?,repeat_skip), deleted = 0, updated_at = ? WHERE id = ?',
         [title, description, date, start, end, isNaN(remind) ? 10 : remind, color,
-          done ? 1 : 0, updatedAt, id]);
+          done ? 1 : 0, repeat ?? null, until ?? null, completed ?? null, skipped ?? null, updatedAt, id]);
     } else {
       const bucket: relationalStore.ValuesBucket = {
         title: title,
@@ -530,9 +583,10 @@ export class Db {
         remind_minutes: isNaN(remind) ? 10 : remind,
         color: color,
         done: done ? 1 : 0,
-        repeat: '',
-        repeat_until: '',
-        done_dates: '',
+        repeat: repeat ?? '',
+        repeat_until: until ?? '',
+        done_dates: completed ?? '',
+        repeat_skip: skipped ?? '',
         created_at: Db.stamp(),
         uid: uid,
         updated_at: updatedAt,
@@ -707,12 +761,14 @@ export class Db {
     predicates.equalTo('id', id).and().equalTo('deleted', 0);
     const rows = await Db.need().query(predicates, [
       'id', 'title', 'description', 'date', 'start_time', 'end_time',
-      'remind_minutes', 'color', 'done', 'reminder_id',
+      'remind_minutes', 'color', 'done', 'reminder_id', 'repeat', 'done_dates',
     ]);
     let out: EventRow | null = null;
     if (rows.goToFirstRow()) {
       out = {
         id: rows.getLong(rows.getColumnIndex('id')),
+        repeat: rows.getString(rows.getColumnIndex('repeat')),
+        done_dates: rows.getString(rows.getColumnIndex('done_dates')),
         title: rows.getString(rows.getColumnIndex('title')),
         description: rows.getString(rows.getColumnIndex('description')),
         date: rows.getString(rows.getColumnIndex('date')),
@@ -730,15 +786,23 @@ export class Db {
 
   /** 全字段更新（AI 工具用，日期也可改） */
   static async updateEventFields(id: number, title: string, date: string,
-    startTime: string, endTime: string, done: boolean, description: string): Promise<void> {
+    startTime: string, endTime: string, done: boolean, description: string, color?: string,
+    repeat?: string, until?: string): Promise<void> {
     await Db.need().executeSql(
-      'UPDATE events SET title = ?, date = ?, start_time = ?, end_time = ?, done = ?, description = ?, updated_at = ? WHERE id = ?',
-      [title, date, startTime, endTime, done ? 1 : 0, description, Db.isoNow(), id]);
+      'UPDATE events SET title=?1, date=?2, start_time=?3, end_time=?4, ' +
+      "done=CASE WHEN coalesce(?8,repeat)<>'' AND repeat='' THEN 0 ELSE ?5 END, " +
+      "done_dates=CASE WHEN ?8='' THEN '' WHEN repeat='' AND ?8<>'' AND ?5=1 THEN ?2 ELSE done_dates END, " +
+      "repeat_skip=CASE WHEN ?8='' THEN '' ELSE repeat_skip END, description=?6, color=coalesce(?7,color), " +
+      'repeat=coalesce(?8,repeat), repeat_until=coalesce(?9,repeat_until), updated_at=?10 WHERE id=?11',
+      [title, date, startTime, endTime, done ? 1 : 0, description, color ?? null, repeat ?? null, until ?? null, Db.isoNow(), id]);
   }
 
-  static async setDone(id: number, done: boolean): Promise<void> {
-    await Db.need().executeSql('UPDATE events SET done = ?, updated_at = ? WHERE id = ?',
-      [done ? 1 : 0, Db.isoNow(), id]);
+  static async setDone(id: number, done: boolean, date: string): Promise<void> {
+    await Db.need().executeSql(
+      "UPDATE events SET done=CASE WHEN repeat='' THEN ?1 ELSE 0 END, done_dates=CASE " +
+      "WHEN repeat='' THEN '' WHEN ?1=0 THEN trim(replace(','||replace(done_dates,'*','')||',', ','||?2||',', ','), ',') " +
+      "WHEN instr(','||done_dates||',', ','||?2||',')>0 THEN done_dates ELSE trim(done_dates||','||?2, ',') END, " +
+      'updated_at=?3 WHERE id=?4', [done ? 1 : 0, date, Db.isoNow(), id]);
   }
 
   /** 删除用墓碑（deleted=1），同步时另一台设备才知道这条被删了 */
@@ -808,6 +872,45 @@ export class Db {
 
   static async memoDelete(id: number): Promise<void> {
     await Db.need().executeSql('DELETE FROM memos WHERE id = ?', [id]);
+  }
+
+  static async memoUpdate(id: number, body: string): Promise<void> {
+    await Db.need().executeSql('UPDATE memos SET body=? WHERE id=?', [body, id]);
+  }
+
+  static async contacts(): Promise<StudentContact[]> {
+    const rows = await Db.need().querySql('SELECT id,name,title,email,phone,wechat,qq,extra,note FROM student_contacts ORDER BY name,id');
+    const items: StudentContact[] = [];
+    try {
+      while (rows.goToNextRow()) {
+        items.push({ id: rows.getLong(0), name: rows.getString(1), title: rows.getString(2),
+          email: rows.getString(3), phone: rows.getString(4), wechat: rows.getString(5),
+          qq: rows.getString(6), extra: rows.getString(7), note: rows.getString(8) });
+      }
+    } finally { rows.close(); }
+    return items;
+  }
+
+  static async saveContact(item: StudentContact): Promise<void> {
+    const vals: relationalStore.ValuesBucket = { name: item.name, title: item.title, email: item.email,
+      phone: item.phone, wechat: item.wechat, qq: item.qq, extra: item.extra, note: item.note,
+      updated_at: Db.isoNow() };
+    if (item.id > 0) {
+      await Db.need().update(vals, new relationalStore.RdbPredicates('student_contacts').equalTo('id', item.id));
+    } else {
+      vals['created_at'] = Db.isoNow();
+      await Db.need().insert('student_contacts', vals);
+    }
+  }
+
+  static async deleteContact(id: number): Promise<void> {
+    await Db.need().executeSql('DELETE FROM student_contacts WHERE id=?', [id]);
+  }
+
+  static async addWatchedMail(uid: string, subject: string, sender: string): Promise<void> {
+    const sql = 'INSERT INTO events (uid,title,description,date,created_at,updated_at) ' +
+      'SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM events WHERE uid=?)';
+    await Db.need().executeSql(sql, [uid, '邮件：' + subject, sender, Db.today(), Db.stamp(), Db.isoNow(), uid]);
   }
 
   static async flashcardAdd(question: string, answer: string, tag: string): Promise<number> {
@@ -989,9 +1092,11 @@ export class Db {
     return await Db.need().insert('papers', bucket);
   }
 
-  static async paperList(): Promise<PaperRow[]> {
+  static async paperList(query: string = '', project: string = ''): Promise<PaperRow[]> {
     const rows = await Db.need().querySql(
-      'SELECT id, title, authors, year, url, summary, note, stars, color, file_path FROM papers ORDER BY id DESC');
+      'SELECT id, title, authors, year, url, summary, note, stars, color, file_path, project FROM papers ' +
+      "WHERE (? = '' OR project = ?) AND instr(lower(title || ' ' || authors || ' ' || note || ' ' || summary || ' ' || year), lower(?)) > 0 ORDER BY id DESC",
+      [project, project, query.trim()]);
     const out: PaperRow[] = [];
     while (rows.goToNextRow()) {
       out.push({
@@ -1005,16 +1110,17 @@ export class Db {
         stars: rows.getLong(7),
         color: rows.getString(8),
         filePath: rows.getString(9),
+        project: rows.getString(10),
       });
     }
     rows.close();
     return out;
   }
 
-  static async paperUpdate(id: number, note: string, stars: number, color: string): Promise<void> {
+  static async paperUpdate(id: number, note: string, stars: number, color: string, project?: string): Promise<void> {
     await Db.need().executeSql(
-      'UPDATE papers SET note = ?, stars = ?, color = ?, updated_at = ? WHERE id = ?',
-      [note, stars, color, Db.isoNow(), id]);
+      'UPDATE papers SET note = ?, stars = ?, color = ?, project = coalesce(?,project), updated_at = ? WHERE id = ?',
+      [note, stars, color, project ?? null, Db.isoNow(), id]);
   }
 
   static async paperSetFile(id: number, path: string): Promise<void> {

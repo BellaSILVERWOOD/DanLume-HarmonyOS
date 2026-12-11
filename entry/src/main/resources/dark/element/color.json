@@ -1,0 +1,9 @@
+{
+  "color": [
+    { "name": "start_window_background", "value": "#17191D" },
+    { "name": "surface", "value": "#17191D" },
+    { "name": "panel", "value": "#25282F" },
+    { "name": "content", "value": "#F1F2F4" },
+    { "name": "secondary", "value": "#BCC0CA" }
+  ]
+}

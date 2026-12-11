@@ -146,7 +146,7 @@ export struct SportScorePanel {
         Button('新版 UIS').height(34).onClick(() => { this.openUis(); })
         Button('回查考勤').height(34).onClick(() => { this.checkAttendance(); })
       }.width('100%').padding({ left: 12, right: 12, top: 8 })
-      Text(this.hint).fontSize(13).fontColor('#5c6270').width('100%').padding({ left: 12, right: 12 })
+      Text(this.hint).fontSize(13).fontColor($r('app.color.secondary')).width('100%').padding({ left: 12, right: 12 })
       Web({ src: PORTAL, controller: this.controller })
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -173,6 +173,6 @@ export struct SportScorePanel {
         })
         .onPageEnd(() => { void this.readScore(); })
         .layoutWeight(1).width('100%')
-    }.height('100%').width('100%').backgroundColor(Color.White)
+    }.height('100%').width('100%').backgroundColor($r('app.color.surface'))
   }
 }

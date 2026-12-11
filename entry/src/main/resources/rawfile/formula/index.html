@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' resource:; style-src 'self' 'unsafe-inline' resource:; font-src 'self' resource:">
+<link rel="stylesheet" href="katex.min.css">
+<style>
+  body { color: #25252b; font: 15px system-ui; margin: 12px; }
+  #formula { overflow-x: auto; }
+  #error { color: #9e2845; overflow-wrap: anywhere; }
+</style>
+<div id="formula" aria-live="polite"></div>
+<div id="error" role="status"></div>
+<script src="katex.min.js"></script>
+<script>
+  function renderFormula(source) {
+    const output = document.getElementById('formula');
+    const error = document.getElementById('error');
+    output.textContent = '';
+    error.textContent = '';
+    if (!source.trim()) return;
+    try {
+      katex.render(source, output, { displayMode: true, trust: false, maxSize: 12 });
+    } catch (cause) {
+      error.textContent = String(cause.message || cause);
+    }
+  }
+</script>
+</html>

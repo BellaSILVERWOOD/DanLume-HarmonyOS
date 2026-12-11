@@ -9,6 +9,22 @@
 import socket from '@ohos.net.socket';
 import buffer from '@ohos.buffer';
 
+/** 每轮对话独立持有，可贯穿连接、流式响应及非流式回退。 */
+export class ChatCancellation {
+  approve: ((name: string, detail: string) => Promise<boolean>) | null = null;
+  stopped: boolean = false;
+  close: (() => void) | null = null;
+
+  stop(): void {
+    this.stopped = true;
+    if (this.close) this.close();
+  }
+
+  check(): void {
+    if (this.stopped) throw new Error('已停止生成');
+  }
+}
+
 class UrlParts {
   host: string = '';
   path: string = '/';
@@ -99,11 +115,18 @@ class SseDecoder {
 
 /** 发一个 HTTPS POST，按 SSE 事件回调；返回 HTTP 状态码 */
 export async function streamPost(url: string, headers: Record<string, string>, body: string,
-  onEvent: (event: string) => void): Promise<number> {
+  onEvent: (event: string) => void, signal: ChatCancellation): Promise<number> {
+  signal.check();
   const parts = parseUrl(url);
   const tcp = socket.constructTCPSocketInstance();
+  let closeSocket = (): void => { tcp.close().catch(() => {}); };
+  signal.close = closeSocket;
+  try {
   await tcp.connect({ address: { address: parts.host, port: parts.port }, timeout: 15000 });
+  signal.check();
   const tls = socket.constructTLSSocketInstance(tcp);
+  closeSocket = (): void => { tls.close().catch(() => {}); };
+  signal.close = closeSocket;
   await tls.connect({
     address: { address: parts.host, port: parts.port },
     secureOptions: {
@@ -112,6 +135,7 @@ export async function streamPost(url: string, headers: Record<string, string>, b
     },
     timeout: 15000,
   });
+  signal.check();
 
   let raw = '';
   let headersDone = false;
@@ -122,19 +146,17 @@ export async function streamPost(url: string, headers: Record<string, string>, b
   const sse = new SseDecoder(onEvent);
 
   return await new Promise<number>((resolve: (code: number) => void) => {
+    let timeout: number = -1;
     const finish = (): void => {
       if (finished) {
         return;
       }
       finished = true;
-      try {
-        tls.close();
-      } catch (e) {
-        // 忽略
-      }
+      clearTimeout(timeout);
       resolve(status);
     };
     tls.on('message', (info: socket.SocketMessageInfo) => {
+      if (finished || signal.stopped) return;
       raw += buffer.from(info.message).toString('utf8');
       if (!headersDone) {
         const idx = raw.indexOf('\r\n\r\n');
@@ -158,7 +180,8 @@ export async function streamPost(url: string, headers: Record<string, string>, b
     });
     tls.on('close', () => { finish(); });
     tls.on('error', () => { finish(); });
-    setTimeout(finish, 180000);
+    timeout = setTimeout(finish, 180000);
+    signal.close = finish;
 
     const headLines: string[] = [
       `POST ${parts.path} HTTP/1.1`,
@@ -174,4 +197,8 @@ export async function streamPost(url: string, headers: Record<string, string>, b
     const payload = `${headLines.join('\r\n')}\r\n\r\n${body}`;
     tls.send(buffer.from(payload, 'utf8').buffer).catch(() => { finish(); });
   });
+  } finally {
+    signal.close = null;
+    closeSocket();
+  }
 }

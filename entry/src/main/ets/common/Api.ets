@@ -19,8 +19,8 @@ import zlib from '@ohos.zlib';
 import deviceInfo from '@ohos.deviceInfo';
 import common from '@ohos.app.ability.common';
 import { Db, ChatMessageRow, MemoryRow } from './Db';
-import { enabledToolSpecs, PHONE_TOOL_NAMES, TOOL_LABELS } from './AiTools';
-import { streamPost } from './Stream';
+import { enabledToolSpecs, PHONE_TOOL_NAMES, TOOL_LABELS, toolEnabled } from './AiTools';
+import { streamPost, ChatCancellation } from './Stream';
 import { sendMail, fetchInbox } from './Mail';
 
 export interface LoginResult {
@@ -129,12 +129,17 @@ interface HttpResult {
 async function request(
   method: http.RequestMethod,
   url: string,
-  body: string | null,
+  body: string | ArrayBuffer | null,
   token: string | null,
+  signal?: ChatCancellation,
 ): Promise<HttpResult> {
+  signal?.check();
   const client = http.createHttp();
+  if (signal) signal.close = () => { client.destroy(); };
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string> = {
+      'Content-Type': body instanceof ArrayBuffer ? 'application/octet-stream' : 'application/json'
+    };
     if (token !== null && token.length > 0) {
       headers['Authorization'] = `Bearer ${token}`;
     }
@@ -147,7 +152,8 @@ async function request(
     });
     return { code: response.responseCode as number, body: `${response.result}` };
   } finally {
-    client.destroy();
+    if (signal) signal.close = null;
+    if (!signal?.stopped) client.destroy();
   }
 }
 
@@ -219,6 +225,15 @@ export class Api {
     return await Db.getSetting('server_token', '');
   }
 
+  static async uploadCampusProof(base: string, token: string, bytes: ArrayBuffer): Promise<string> {
+    const result = await request(http.RequestMethod.POST, `${base}/api/v1/uploads`, bytes, token);
+    const data = JSON.parse(result.body) as Record<string, Object>;
+    if (result.code !== 200 || data['ok'] !== true || typeof data['path'] !== 'string') {
+      throw new Error(`${data['message'] ?? '上传失败'}（${result.code}）`);
+    }
+    return data['path'] as string;
+  }
+
   static async login(username: string, password: string): Promise<LoginResult> {
     const base = await Api.serverUrl();
     const payload: LoginPayload = {
@@ -261,7 +276,7 @@ export class Api {
     const result = await request(
       http.RequestMethod.GET, `${base}/api/v1/announcements?since=${since}&limit=200`, null, null);
     if (result.code !== 200) {
-      return [];
+      throw new Error(`HTTP ${result.code}`);
     }
     const data = JSON.parse(result.body) as Record<string, Object>;
     const items = data['items'];
@@ -360,7 +375,7 @@ export class Api {
 
   /** 流式对话：边收边回调（text 是累计正文，reasoning 是累计思考过程） */
   static async chatStreaming(userText: string, turns: ChatTurn[],
-    onDelta: (text: string, reasoning: string) => void): Promise<string> {
+    onDelta: (text: string, reasoning: string) => void, signal: ChatCancellation, imageUrl: string = ''): Promise<string> {
     const profile = await Api.activeProfile();
     if (profile === null || profile.key.trim().length === 0) {
       throw new Error('还没配置 AI 接口（我的 → AI 接口）');
@@ -372,7 +387,7 @@ export class Api {
     for (const turn of turns) {
       messages.push(Api.msg(turn.role, turn.text));
     }
-    messages.push(Api.msg('user', userText));
+    messages.push(Api.userMessage(userText, imageUrl));
     const tools = await enabledToolSpecs();
     if (tools.length > 0) {
       messages.push(Api.msg('system', TOOL_HINT));
@@ -380,19 +395,23 @@ export class Api {
     let visible = '';
     let reasoningAll = '';
     for (let round = 0; round < 4; round += 1) {
+      signal.check();
       const before = visible;
       let result: StreamResult;
       try {
         result = await Api.streamOnceRaw(base, model, profile.key, messages, tools,
           (text: string, reasoning: string) => {
             onDelta(before + text, reasoningAll + reasoning);
-          });
+          }, signal);
       } catch (e) {
+        signal.check();
         console.info(`[ai] raw stream failed: ${e}, fallback to non-stream`);
-        const full = await Api.chat(userText, turns);
+        const full = await Api.chat(userText, turns, signal, imageUrl);
+        signal.check();
         onDelta(full.text, reasoningAll + full.reasoning);
         return full.text;
       }
+      signal.check();
       visible += result.content;
       reasoningAll += result.reasoning;
       onDelta(visible, reasoningAll);
@@ -400,7 +419,8 @@ export class Api {
         if (visible.length === 0) {
           // 流式没拿到内容（服务端不支持 SSE 或解析失败）→ 退回整段请求，至少保证有回答
           console.info('[ai] stream empty, fallback to non-stream');
-          const full = await Api.chat(userText, turns);
+          const full = await Api.chat(userText, turns, signal, imageUrl);
+          signal.check();
           onDelta(full.text, reasoningAll + full.reasoning);
           return full.text;
         }
@@ -413,6 +433,7 @@ export class Api {
       };
       messages.push(assistant);
       for (const raw of result.toolCalls) {
+        signal.check();
         const call = raw as Record<string, Object>;
         const fn = call['function'] as Record<string, Object>;
         const name = `${fn['name'] ?? ''}`;
@@ -420,11 +441,10 @@ export class Api {
         const callId = `${call['id'] ?? ''}`;
         let out = '';
         try {
-          out = await Api.runTool(name, args);
+          out = await Api.runTool(name, args, signal);
         } catch (e) {
           out = `工具执行失败：${e}`;
         }
-        console.info(`[ai] tool ${name}(${args}) -> ${out}`);
         const toolMsg: Record<string, string> = {
           'role': 'tool',
           'tool_call_id': callId,
@@ -515,7 +535,7 @@ export class Api {
 
   /** 走自己实现的 HTTPS（Stream.ets）做流式：http 模块的 dataReceive 在真机上不触发 */
   private static async streamOnceRaw(base: string, model: string, key: string, messages: Object[],
-    tools: Object[], onDelta: (text: string, reasoning: string) => void): Promise<StreamResult> {
+    tools: Object[], onDelta: (text: string, reasoning: string) => void, signal: ChatCancellation): Promise<StreamResult> {
     const result = new StreamResult();
     const body: Record<string, Object> = {
       'model': model,
@@ -533,7 +553,8 @@ export class Api {
       'Authorization': `Bearer ${key}`,
     }, JSON.stringify(body), (event: string) => {
       Api.applySse(event, result, deltas, onDelta);
-    });
+    }, signal);
+    signal.check();
     if (code !== 200) {
       throw new Error(`AI 返回 ${code}`);
     }
@@ -616,7 +637,7 @@ export class Api {
     }
   }
 
-  static async chat(userText: string, turns: ChatTurn[]): Promise<ChatReply> {
+  static async chat(userText: string, turns: ChatTurn[], signal?: ChatCancellation, imageUrl: string = ''): Promise<ChatReply> {
     const profile = await Api.activeProfile();
     if (profile === null || profile.key.trim().length === 0) {
       throw new Error('还没配置 AI 接口（我的 → AI 接口）');
@@ -629,7 +650,7 @@ export class Api {
     for (const turn of turns) {
       messages.push(Api.msg(turn.role, turn.text));
     }
-    messages.push(Api.msg('user', userText));
+    messages.push(Api.userMessage(userText, imageUrl));
 
     // 设置里开了「AI 工具」才会带 tools 过去，否则跟以前一样纯聊天
     const tools = await enabledToolSpecs();
@@ -648,7 +669,8 @@ export class Api {
         body['tool_choice'] = 'auto';
       }
       const result = await request(
-        http.RequestMethod.POST, `${base}/chat/completions`, JSON.stringify(body), profile.key);
+        http.RequestMethod.POST, `${base}/chat/completions`, JSON.stringify(body), profile.key, signal);
+      signal?.check();
       if (result.code !== 200) {
         throw new Error(`${profile.name || model} 返回 ${result.code}`);
       }
@@ -670,6 +692,7 @@ export class Api {
       // 有工具调用：把模型的这条消息原样塞回去，再逐条执行 + 回填结果
       messages.push(message);
       for (const raw of calls) {
+        signal?.check();
         const call = raw as Record<string, Object>;
         const callId = `${call['id'] ?? ''}`;
         const fn = call['function'] as Record<string, Object>;
@@ -677,11 +700,10 @@ export class Api {
         const args = `${fn['arguments'] ?? '{}'}`;
         let out = '';
         try {
-          out = await Api.runTool(name, args);
+          out = await Api.runTool(name, args, signal);
         } catch (e) {
           out = `工具执行失败：${e}`;
         }
-        console.info(`[ai] tool ${name}(${args}) -> ${out}`);
         Api.pushToolResult(messages, callId, out);
       }
     }
@@ -700,6 +722,16 @@ export class Api {
     return m;
   }
 
+  static userMessage(text: string, imageUrl: string): Object {
+    if (!imageUrl) return Api.msg('user', text);
+    const caption: Record<string, string> = { 'type': 'text', 'text': text };
+    const url: Record<string, string> = { 'url': imageUrl };
+    const photo: Record<string, Object> = { 'type': 'image_url', 'image_url': url };
+    const parts: Object[] = [caption, photo];
+    const message: Record<string, Object> = { 'role': 'user', 'content': parts };
+    return message;
+  }
+
   private static pushToolResult(list: Object[], callId: string, content: string): void {
     const m: Record<string, string> = {
       'role': 'tool',
@@ -710,7 +742,8 @@ export class Api {
   }
 
   /** 本地执行模型要调的工具（日程 / 时间 / arXiv / 设置） */
-  private static async runTool(name: string, argsJson: string): Promise<string> {
+  private static async runTool(name: string, argsJson: string, signal?: ChatCancellation): Promise<string> {
+    if (PHONE_TOOL_NAMES.indexOf(name) < 0 || !await toolEnabled(name)) return '该工具未启用';
     let args: Record<string, Object> = {};
     try {
       args = JSON.parse(argsJson) as Record<string, Object>;
@@ -718,6 +751,16 @@ export class Api {
       args = {};
     }
     const textOf = (key: string): string => `${args[key] ?? ''}`.trim();
+    const preferences = ['ai_model', 'ai_active', 'school_id'];
+    if ((name === 'setting_get' || name === 'setting_set') && !preferences.includes(textOf('key'))) {
+      return '只能访问当前模型和学校显示偏好';
+    }
+    const sensitive = ['schedule_delete', 'memory_delete', 'fs_read', 'fs_discard', 'zip_extract',
+      'mail_send', 'mail_inbox', 'setting_set'];
+    if (sensitive.includes(name)) {
+      if (!signal || !signal.approve || !await signal.approve(name, argsJson)) return '用户未授权此操作';
+    }
+    signal?.check();
     const numOf = (key: string, fallback: number): number => {
       const n = parseInt(`${args[key] ?? ''}`, 10);
       return isNaN(n) ? fallback : n;
@@ -766,7 +809,8 @@ export class Api {
       const end = textOf('end_time').length > 0 ? textOf('end_time') : row.end_time;
       const doneText = textOf('done');
       const done = doneText.length > 0 ? (doneText === 'true' || doneText === '1') : row.done;
-      await Db.updateEventFields(id, title, date, start, end, done, row.description);
+      await Db.updateEventFields(id, title, date, start, end, row.repeat ? row.done : done, row.description);
+      if (row.repeat && doneText && row.done_dates !== '*') await Db.setDone(id, done, date);
       return `已更新 id=${id}`;
     }
     if (name === 'schedule_delete') {
@@ -812,9 +856,6 @@ export class Api {
     if (name === 'setting_set') {
       const key = textOf('key');
       const value = textOf('value');
-      if (!key.startsWith('ai_') && !key.startsWith('server_')) {
-        return '只能写 ai_ / server_ 开头的设置项';
-      }
       await Db.setSetting(key, value);
       return `已写入 ${key}`;
     }
@@ -977,16 +1018,7 @@ export class Api {
     if (name === 'literature_search') {
       const query = textOf('query');
       const limit = numOf('limit', 8);
-      const arxiv = await Api.arxivSearch(query, limit);
-      const crossref = await Api.crossrefLines(query, limit);
-      const out: string[] = [];
-      for (const hit of arxiv) {
-        out.push(`[arXiv] ${hit.title} | ${hit.authors} | ${hit.year} | ${hit.url}`);
-      }
-      for (const line of crossref) {
-        out.push(`[Crossref] ${line}`);
-      }
-      return out.slice(0, limit).join('\n');
+      return await Api.literatureSearch(query, limit);
     }
     if (name === 'citation_format') {
       return Api.citation(textOf('title'), textOf('authors'), textOf('year'),
@@ -998,26 +1030,14 @@ export class Api {
       const year = textOf('year');
       const journal = textOf('journal');
       const doi = textOf('doi');
-      const lines: string[] = [];
-      lines.push('%0 Journal Article');
-      for (const a of authors.split(',')) {
-        if (a.trim().length > 0) {
-          lines.push(`%A ${a.trim()}`);
-        }
-      }
-      lines.push(`%T ${title}`);
-      lines.push(`%D ${year}`);
-      if (journal.length > 0) {
-        lines.push(`%J ${journal}`);
-      }
-      if (doi.length > 0) {
-        lines.push(`%R ${doi}`);
-      }
       const name = `ref_${Date.now()}.enw`;
       const path = Api.resolvePath(name);
       const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
-      fs.writeSync(file.fd, lines.join('\n'));
-      fs.closeSync(file);
+      try {
+        fs.writeSync(file.fd, Api.endnoteText(title, authors, year, journal, doi));
+      } finally {
+        fs.closeSync(file);
+      }
       return `已导出 ${path}`;
     }
     if (name === 'pdf_download') {
@@ -1212,12 +1232,18 @@ export class Api {
 
   /** 相对路径落到应用 filesDir 下 */
   private static resolvePath(p: string): string {
-    if (p.startsWith('/')) {
-      return p;
-    }
     const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
-    const base = ctx !== undefined ? ctx.filesDir : '';
-    return `${base}/${p}`;
+    if (!ctx) throw new Error('应用目录不可用');
+    const relative = p.startsWith(ctx.filesDir + '/') ? p.slice(ctx.filesDir.length + 1) : p;
+    const parts = relative.split('/');
+    if (parts.some((part: string) => !part || part === '.' || part === '..') ||
+        /[\\:\x00]/.test(relative)) throw new Error('请选择应用目录中的文件');
+    let target = ctx.filesDir;
+    for (const part of parts) {
+      target += '/' + part;
+      if (fs.accessSync(target) && fs.lstatSync(target).isSymbolicLink()) throw new Error('不能访问符号链接');
+    }
+    return target;
   }
 
   private static stripHtml(html: string): string {
@@ -1360,7 +1386,7 @@ export class Api {
   }
 
   /** GB/T 7714 或 APA */
-  private static citation(title: string, authors: string, year: string,
+  static citation(title: string, authors: string, year: string,
     journal: string, doi: string, style: string): string {
     const names = authors.split(',').map((s: string) => s.trim()).filter((s: string) => s.length > 0);
     const apaNames = names.join(', ');
@@ -1373,6 +1399,39 @@ export class Api {
     const j = journal.length > 0 ? `[J]. ${journal}, ${year}.` : `[J]. ${year}.`;
     const doiPart = doi.length > 0 ? ` DOI:${doi}.` : '';
     return `${gbtNames}. ${title}${j}${doiPart}`;
+  }
+
+  static endnoteText(title: string, authors: string, year: string, journal: string, doi: string,
+    url: string = ''): string {
+    const lines: string[] = ['%0 Journal Article'];
+    for (const author of authors.split(',')) {
+      if (author.trim()) lines.push(`%A ${author.trim()}`);
+    }
+    lines.push(`%T ${title}`, `%D ${year}`);
+    if (journal) lines.push(`%J ${journal}`);
+    if (doi) lines.push(`%R ${doi}`);
+    if (url) lines.push(`%U ${url}`);
+    return lines.join('\n') + '\n';
+  }
+
+  static async literatureSearch(query: string, limit: number): Promise<string> {
+    const arxiv: string[] = [];
+    const crossrefRequest = Api.crossrefLines(query, limit);
+    try {
+      const hits = await Api.arxivSearch(query, limit);
+      for (const hit of hits) {
+        arxiv.push(`[arXiv] ${hit.title} | ${hit.authors} | ${hit.year} | ${hit.url}`);
+      }
+    } catch (e) {
+      // 仍然展示另一来源已返回的结果。
+    }
+    const crossref = await crossrefRequest;
+    const out: string[] = [];
+    for (let i = 0; i < limit && (i < arxiv.length || i < crossref.length); i++) {
+      if (i < arxiv.length) out.push(arxiv[i]);
+      if (i < crossref.length) out.push(`[Crossref] ${crossref[i]}`);
+    }
+    return out.slice(0, limit).join('\n');
   }
 
   private static async downloadTo(url: string, path: string): Promise<boolean> {

@@ -9,6 +9,21 @@ import { joinClass, leaveClass, syncClassEvents, saveClassEvent } from '../commo
 import { ClassEventRow } from '../common/Db';
 import { duplicateReport, aiRateReport } from '../common/PaperTools';
 import { SportScorePanel } from './SportScorePanel';
+import { MemoEditor } from './MemoEditor';
+import { StudentContacts } from './StudentContacts';
+import { MailWatchSettings } from './MailWatchSettings';
+import { MailReviewPanel } from './MailReviewPanel';
+import { MailWatch } from '../common/MailWatch';
+import { FormulaPanel } from './FormulaPanel';
+import { LocalDocsPanel } from './LocalDocsPanel';
+import { CampusVerification } from './CampusVerification';
+import { AccountTools } from './AccountTools';
+import { ThemePicker } from './ThemePicker';
+import { isoWeek, mondayOf, shiftDate } from '../common/CalendarDays';
+import { ChatCancellation } from '../common/Stream';
+import { AnnouncementStream } from '../common/AnnouncementStream';
+import { exportDlpk } from '../common/Backup';
+import { AnswerReader, imageForChat } from '../common/ChatMedia';
 import { parseMarkdown, MdBlock, MdKind, MdSpan } from '../common/Md';
 import common from '@ohos.app.ability.common';
 import reminderAgentManager from '@ohos.reminderAgentManager';
@@ -30,6 +45,9 @@ interface ChatLine {
 
 /** 今日列表的一项（ArkTS 不允许对象字面量当类型，ForEach 回调也要写类型） */
 interface EventItem {
+  seriesComplete: boolean;
+  repeat: string;
+  color: string;
   id: number;
   title: string;
   start: string;
@@ -43,6 +61,11 @@ interface NoticeItem {
   title: string;
   body: string;
   created_at: string;
+}
+
+interface FocusSession {
+  end: number;
+  reminder: number;
 }
 
 /** 记忆抽屉里的一行：0 = 文件夹标题，1 = 记忆条目 */
@@ -71,8 +94,16 @@ struct Index {
   // 每个标签页各自的输入内容，别共用一个 draft（会在页面之间串）
   @State todayDraft: string = '';
   @State chatDraft: string = '';
+  @State photoUri: string = '';
+  private lastImage: string = '';
+  private lastImageSession: number = 0;
+  private reader: AnswerReader = new AnswerReader();
+  @State readingText: string = '';
   @State chat: ChatLine[] = [];
   @State asking: boolean = false;
+  private generation: ChatCancellation = new ChatCancellation();
+  private approvalSession: number = 0;
+  private allowedTools: Set<string> = new Set<string>();
   @State accountName: string = '';
   @State sportOpen: boolean = false;
   @State sportCount: number = -1;
@@ -158,6 +189,10 @@ struct Index {
   @State flashReveal: boolean = false;
   @State pomoLeft: number = 0;
   @State pomoOn: boolean = false;
+  @State focusOpen: boolean = false;
+  @State focusBusy: boolean = false;
+  @State focusHint: string = '';
+  private focusSession: FocusSession = { end: 0, reminder: -1 };
   pomoTimer: number = -1;
   // AI 历史会话 / 记忆
   @State drawer: string = 'none';
@@ -176,12 +211,18 @@ struct Index {
   @State aiKey: string = '';
   @State serverUrl: string = '';
   @State notices: NoticeItem[] = [];
+  private noticeStream: AnnouncementStream = new AnnouncementStream();
+  private noticeEpoch: number = 0;
+  private pageVisible: boolean = false;
+  private mailWatcher: MailWatch = new MailWatch();
   // 行内编辑：editingId 是正在编辑的日程 id（0 = 没有在编辑）
   @State editingId: number = 0;
   @State editingTitle: string = '';
   // 日历页：month = "YYYY-MM"
   @State month: string = '';
   @State monthRows: EventRow[] = [];
+  @State showingWeek: boolean = false;
+  private calendarEpoch: number = 0;
   // 日历页：选中的那天 + 那天的事件 + 快速新增 / 编辑状态
   @State selDate: string = '';
   @State dayRows: EventRow[] = [];
@@ -193,6 +234,10 @@ struct Index {
   @State editEnd: string = '';
   @State editDate: string = '';
   @State editDesc: string = '';
+  @State editColor: string = '';
+  @State editRepeat: string = '';
+  @State editUntil: string = '';
+  private repeatLabels: Record<string, string> = { '': '不重复', 'daily': '每天', 'weekly': '每周', 'monthly': '每月', 'yearly': '每年' };
   @State editAllDay: boolean = false;
   @State editRemind: number = 10;
   @State customRemind: string = '';
@@ -206,6 +251,11 @@ struct Index {
   @State paperSel: number = -1;
   // 我的文献库
   @State library: PaperRow[] = [];
+  @State libraryQuery: string = '';
+  @State libraryProject: string = '';
+  @State filteredLibrary: PaperRow[] = [];
+  @State paperProject: string = '';
+  private libraryFilterEpoch: number = 0;
   @State paperEditId: number = 0;
   @State paperNote: string = '';
   @State paperStars: number = 0;
@@ -264,11 +314,34 @@ struct Index {
     this.reloadDay();
   }
 
+  onPageShow(): void {
+    this.pageVisible = true;
+    this.mailWatcher.start(() => { void this.reloadToday(); });
+    void this.restoreFocus();
+    this.restartNotices();
+  }
+
+  onPageHide(): void {
+    this.stopReading();
+    this.pageVisible = false;
+    this.mailWatcher.stop();
+    clearInterval(this.pomoTimer);
+    this.noticeStream.stop();
+    this.noticeEpoch++;
+  }
+
+  restartNotices(): void {
+    if (this.pageVisible) this.noticeStream.start(() => { void this.pullAnnouncements(false); });
+  }
+
   // ------------------------------------------------------------ 数据
   async reloadToday(): Promise<void> {
     const rows = await Db.eventsOn(this.today);
     this.events = rows.map((row): EventItem => {
       const item: EventItem = {
+        seriesComplete: row.done_dates === '*',
+        repeat: row.repeat ?? '',
+        color: row.color,
         id: row.id,
         title: row.title,
         start: row.start_time,
@@ -284,7 +357,16 @@ struct Index {
     if (this.month.length === 0) {
       this.month = this.today.slice(0, 7);
     }
-    this.monthRows = await Db.eventsInMonth(this.month);
+    const epoch = ++this.calendarEpoch;
+    let rows: EventRow[] = [];
+    if (this.showingWeek) {
+      const first = mondayOf(this.selDate || this.today);
+      const last = shiftDate(first, 6);
+      rows = await Db.eventsBetween(first, last);
+    } else {
+      rows = await Db.eventsInMonth(this.month);
+    }
+    if (epoch === this.calendarEpoch) this.monthRows = rows;
   }
 
   /** 日历页下半部分：选中那天的日程 */
@@ -301,6 +383,10 @@ struct Index {
       return;
     }
     this.selDate = date;
+    if (this.showingWeek) {
+      this.month = date.slice(0, 7);
+      await this.reloadMonth();
+    }
     this.editEventId = 0;
     await this.reloadDay();
     await this.reloadClassDay();
@@ -355,6 +441,9 @@ struct Index {
 
   /** 打开「新建日程」弹出的表单（跟系统日历一样是从底部升起的整页） */
   openNewSheet(): void {
+    this.editRepeat = '';
+    this.editUntil = '';
+    this.editColor = '';
     this.editEventId = 0;
     this.editTitle = '';
     this.editDesc = '';
@@ -368,10 +457,13 @@ struct Index {
   }
 
   openEditSheet(row: EventRow): void {
+    this.editRepeat = row.repeat ?? '';
+    this.editUntil = row.repeat_until ?? '';
+    this.editColor = row.color;
     this.editEventId = row.id;
     this.editTitle = row.title;
     this.editDesc = row.description;
-    this.editDate = row.date;
+    this.editDate = row.seriesDate || row.date;
     this.editStart = row.start_time.length > 0 ? row.start_time : '09:00';
     this.editEnd = row.end_time.length > 0 ? row.end_time : '10:00';
     this.editAllDay = row.start_time.length === 0;
@@ -392,7 +484,7 @@ struct Index {
       Row({ space: 10 }) {
         Text('✕')
           .fontSize(16)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(36)
           .height(36)
           .textAlign(TextAlign.Center)
@@ -402,7 +494,7 @@ struct Index {
         Text(this.classEditUid.length > 0 ? '编辑班级日程' : '发布班级日程')
           .fontSize(17)
           .fontWeight(600)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .layoutWeight(1)
           .textAlign(TextAlign.Center)
         Text('✓')
@@ -432,12 +524,12 @@ struct Index {
       }
       .width('100%')
       .borderRadius(16)
-      .backgroundColor(Color.White)
+      .backgroundColor($r('app.color.surface'))
 
       Column({ space: 0 }) {
         Row({ space: 8 }) {
-          Text('日期').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-          Text(this.classEditDate).fontSize(13).fontColor('#8a8f98')
+          Text('日期').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+          Text(this.classEditDate).fontSize(13).fontColor($r('app.color.secondary'))
         }
         .width('100%')
         .height(52)
@@ -460,13 +552,13 @@ struct Index {
       }
       .width('100%')
       .borderRadius(16)
-      .backgroundColor(Color.White)
+      .backgroundColor($r('app.color.surface'))
 
       if (this.classEditUid.length > 0) {
         Button('删除这条班级日程')
           .height(46)
           .width('100%')
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
           .fontColor('#c8546a')
           .fontSize(15)
           .onClick(() => { this.deleteClassEdit(); })
@@ -484,17 +576,20 @@ struct Index {
     this.editEventId = 0;
   }
 
-  pickEditDate(): void {
-    const y = parseInt(this.editDate.slice(0, 4), 10);
-    const m = parseInt(this.editDate.slice(5, 7), 10);
-    const d = parseInt(this.editDate.slice(8, 10), 10);
+  pickEditDate(until: boolean = false): void {
+    const date = until ? this.editUntil || this.editDate : this.editDate;
+    const y = parseInt(date.slice(0, 4), 10);
+    const m = parseInt(date.slice(5, 7), 10);
+    const d = parseInt(date.slice(8, 10), 10);
     const selected = new Date(isNaN(y) ? 2026 : y, isNaN(m) ? 0 : m - 1, isNaN(d) ? 1 : d);
     DatePickerDialog.show({
       start: new Date(2020, 0, 1),
       end: new Date(2035, 11, 31),
       selected: selected,
       onDateAccept: (value: Date) => {
-        this.editDate = `${value.getFullYear()}-${this.pad2(value.getMonth() + 1)}-${this.pad2(value.getDate())}`;
+        const selectedDate = `${value.getFullYear()}-${this.pad2(value.getMonth() + 1)}-${this.pad2(value.getDate())}`;
+        if (until) this.editUntil = selectedDate;
+        else this.editDate = selectedDate;
       },
     });
   }
@@ -568,7 +663,7 @@ struct Index {
     .width(150)
     .padding(6)
     .borderRadius(12)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .shadow({ radius: 16, color: '#1F2A2A40', offsetY: 6 })
   }
 
@@ -622,6 +717,11 @@ struct Index {
     }
     const date = this.editDate.length > 0 ? this.editDate : (this.selDate.length > 0 ? this.selDate : Db.today());
     const start = this.editAllDay ? '' : this.editStart;
+    const until = this.editRepeat ? this.editUntil : '';
+    if (until && until < date) {
+      this.message = '重复截止日期不能早于开始日期';
+      return;
+    }
     const end = this.editAllDay ? '' : this.editEnd;
     let eventId = this.editEventId;
     let oldReminder = 0;
@@ -629,7 +729,8 @@ struct Index {
       const old = await Db.eventById(eventId);
       const done = old !== null ? old.done : false;
       oldReminder = old !== null ? old.reminder_id : 0;
-      await Db.updateEventFields(eventId, title, date, start, end, done, this.editDesc.trim());
+      await Db.updateEventFields(eventId, title, date, start, end, done, this.editDesc.trim(), this.editColor,
+        this.editRepeat, until);
       this.message = '已保存';
     } else {
       eventId = await Db.addEvent({
@@ -638,6 +739,9 @@ struct Index {
         start_time: start,
         end_time: end,
         description: this.editDesc.trim(),
+        color: this.editColor,
+        repeat: this.editRepeat,
+        repeat_until: until,
       });
       this.message = `已加到 ${date}`;
     }
@@ -676,7 +780,7 @@ struct Index {
     const id = this.editEventId;
     AlertDialog.show({
       title: '删除日程',
-      message: '确认删除这条日程吗？',
+      message: this.editRepeat ? '确认删除整个重复系列吗？' : '确认删除这条日程吗？',
       primaryButton: {
         value: '取消',
         action: () => {
@@ -712,7 +816,8 @@ struct Index {
   }
 
   async toggleDayDone(row: EventRow): Promise<void> {
-    await Db.setDone(row.id, !row.done);
+    if (row.done_dates === '*') { this.confirmReopenSeries(row.id, row.date); return; }
+    await Db.setDone(row.id, !row.done, row.date);
     await this.reloadDay();
     await this.reloadMonth();
     await this.reloadToday();
@@ -784,6 +889,15 @@ struct Index {
   }
 
   /** 从电脑端导出的 .dlpk 数据包导入日程 */
+  async exportBackup(): Promise<void> {
+    try {
+      this.message = await exportDlpk(getContext(this) as common.UIAbilityContext);
+    } catch (err) {
+      this.message = `导出失败：${err.message}`;
+    }
+    AlertDialog.show({ title: '导出数据包', message: this.message, confirm: { value: '关闭', action: () => {} } });
+  }
+
   async importComputer(): Promise<void> {
     try {
       const context = getContext(this) as common.UIAbilityContext;
@@ -801,6 +915,10 @@ struct Index {
   }
 
   shiftMonth(delta: number): void {
+    if (this.showingWeek) {
+      void this.selectDay(shiftDate(this.selDate || this.today, delta * 7));
+      return;
+    }
     const y = parseInt(this.month.slice(0, 4), 10);
     const m = parseInt(this.month.slice(5, 7), 10) + delta;
     const first = new Date(y, m - 1, 1);
@@ -859,6 +977,16 @@ struct Index {
   }
 
   weekCells(): DayCell[] {
+    if (this.showingWeek) {
+      const first = mondayOf(this.selDate || this.today);
+      const days: DayCell[] = [];
+      for (let i = 0; i < 7; i++) {
+        const date = shiftDate(first, i);
+        days.push({ date: date, day: Number(date.slice(8)), count: this.countOn(date),
+          inMonth: date.slice(0, 7) === this.month, today: date === Db.today() });
+      }
+      return days;
+    }
     const y = parseInt(this.month.slice(0, 4), 10);
     const m = parseInt(this.month.slice(5, 7), 10);
     const lead = new Date(y, m - 1, 1).getDay();
@@ -1462,8 +1590,18 @@ struct Index {
     this.aiModel = model;
     this.aiName = name;
     const previousServer = await Db.getSetting('server_url', 'https://43.108.99.38.sslip.io');
+    if (previousServer !== server) {
+      this.noticeStream.stop();
+      await Api.logout();
+      this.accountName = '';
+      this.notices = [];
+      this.noticeEpoch++;
+    }
     await Db.setSetting('server_url', server);
-    if (previousServer !== server) await this.reloadSport();
+    if (previousServer !== server) {
+      this.restartNotices();
+      await this.reloadSport();
+    }
 
     const list: AiProfile[] = [];
     for (const p of this.aiProfiles) {
@@ -1526,7 +1664,7 @@ struct Index {
 
   // ------------------------------------------------------------ 小工具
   async reloadTools(): Promise<void> {
-    this.memos = await Db.memoItems(8);
+    this.memos = await Db.memoItems(200);
     this.countdowns = await Db.countdownItems(8);
     this.flashTotal = await Db.countFast('SELECT COUNT(*) FROM flashcards');
   }
@@ -1606,44 +1744,84 @@ struct Index {
     this.flashReveal = false;
   }
 
-  startPomodoro(): void {
-    if (this.pomoOn) {
-      return;
+  async restoreFocus(): Promise<void> {
+    if (this.focusBusy) return;
+    const saved = await Db.getSetting('focus_session', '');
+    if (this.focusBusy) return;
+    if (saved) {
+      try {
+        this.focusSession = JSON.parse(saved) as FocusSession;
+      } catch (err) { this.focusSession = { end: 0, reminder: -1 }; }
     }
-    this.pomoOn = true;
-    this.pomoLeft = 25 * 60;
-    this.pomoTimer = setInterval(() => {
-      if (this.pomoLeft <= 1) {
-        this.stopPomodoro();
-        this.message = '番茄钟结束，休息一下';
-        try {
-          promptAction.showToast({ message: '番茄钟结束，休息一下', duration: 3000 });
-        } catch (e) {
-          // 忽略
-        }
-        return;
-      }
-      this.pomoLeft -= 1;
-    }, 1000);
+    this.tickFocus();
+    this.runFocusClock();
   }
 
-  stopPomodoro(): void {
-    if (this.pomoTimer >= 0) {
+  tickFocus(): void {
+    this.pomoLeft = Math.max(0, Math.ceil((this.focusSession.end - Date.now()) / 1000));
+    this.pomoOn = this.pomoLeft > 0;
+    if (!this.pomoOn) {
       clearInterval(this.pomoTimer);
-      this.pomoTimer = -1;
+      if (this.focusSession.end > 0) {
+        this.message = '番茄钟结束，休息一下';
+        this.focusSession = { end: 0, reminder: -1 };
+        this.focusOpen = false;
+      }
     }
-    this.pomoOn = false;
-    this.pomoLeft = 0;
+  }
+
+  runFocusClock(): void {
+    clearInterval(this.pomoTimer);
+    if (this.pageVisible && this.pomoOn) this.pomoTimer = setInterval(() => { this.tickFocus(); }, 1000);
+  }
+
+  async startPomodoro(): Promise<void> {
+    if (this.pomoOn || this.focusBusy) return;
+    this.focusBusy = true;
+    try {
+      const end = Date.now() + 25 * 60000;
+      this.focusSession = { end: end, reminder: -1 };
+      await Db.setSetting('focus_session', JSON.stringify(this.focusSession));
+      this.focusOpen = true;
+      this.focusHint = '';
+      this.tickFocus();
+      this.runFocusClock();
+      try {
+        await notificationManager.requestEnableNotification(getContext(this) as common.UIAbilityContext);
+        const reminder: reminderAgentManager.ReminderRequestTimer = {
+          reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_TIMER,
+          triggerTimeInSeconds: Math.max(1, Math.ceil((end - Date.now()) / 1000)),
+          title: '专注结束', content: '休息一下吧', snoozeTimes: 0, ringDuration: 2
+        };
+        const id = await reminderAgentManager.publishReminder(reminder);
+        this.focusSession = { end: end, reminder: id };
+        await Db.setSetting('focus_session', JSON.stringify(this.focusSession));
+      } catch (err) { this.focusHint = '系统提醒未开启，返回应用后可查看剩余时间。'; }
+    } catch (err) { this.message = '专注计时未能保存，请重试'; }
+    finally { this.focusBusy = false; this.runFocusClock(); }
+  }
+
+  async stopPomodoro(): Promise<void> {
+    if (this.focusBusy) return;
+    this.focusBusy = true;
+    try {
+      if (this.focusSession.reminder >= 0) await reminderAgentManager.cancelReminder(this.focusSession.reminder);
+      await Db.setSetting('focus_session', '');
+      this.focusSession = { end: 0, reminder: -1 };
+      this.focusOpen = false;
+      this.tickFocus();
+    } catch (err) { this.focusHint = '取消提醒失败，请重试'; }
+    finally { this.focusBusy = false; }
   }
 
   pomoText(): string {
     return `${this.pad2(Math.floor(this.pomoLeft / 60))}:${this.pad2(this.pomoLeft % 60)}`;
   }
 
-  removeEvent(id: number): void {
+  removeEvent(id: number, repeat: string): void {
     AlertDialog.show({
       title: '删除日程',
-      message: '确认删除这条日程吗？',
+      message: repeat ? '确认删除整个重复系列吗？' : '确认删除这条日程吗？',
       primaryButton: {
         value: '取消',
         action: () => {
@@ -1751,9 +1929,19 @@ struct Index {
     await this.reloadToday();
   }
 
-  async toggleDone(id: number, done: boolean): Promise<void> {
-    await Db.setDone(id, !done);
+  confirmReopenSeries(id: number, date: string): void {
+    AlertDialog.show({
+      title: '取消整组完成？', message: '此重复系列已整组完成。继续后，整组会恢复为未完成。',
+      primaryButton: { value: '保留', action: () => {} },
+      secondaryButton: { value: '恢复整组', action: () => { void this.toggleDone(id, true, date); } }
+    });
+  }
+
+  async toggleDone(id: number, done: boolean, date: string = this.today): Promise<void> {
+    await Db.setDone(id, !done, date);
     await this.reloadToday();
+    await this.reloadDay();
+    await this.reloadMonth();
   }
 
   /** 当前对话转成「用户/助手」成对的 turns（只发纯问题会让模型从头答最早那题） */
@@ -1766,33 +1954,78 @@ struct Index {
   }
 
   async askMeizi(): Promise<void> {
-    const text = this.chatDraft.trim();
+    const uri = this.photoUri;
+    const text = this.chatDraft.trim() || (uri ? '请描述这张图片。' : '');
     if (text.length === 0 || this.asking) {
       return;
     }
     this.asking = true;
+    this.generation = new ChatCancellation();
     this.message = '';
     const turns = this.chatTurns();
-    this.chat.push({ role: 'user', text: text });
-    this.chatDraft = '';
-    if (this.chatSessionId === 0) {
-      this.chatSessionId = await Db.chatSessionCreate(
-        text.length > 20 ? `${text.substring(0, 20)}…` : text);
+    try {
+      const photo = uri ? await imageForChat(uri) : '';
+      if (this.generation.stopped) return;
+      const storedText = photo ? '【附图】' + text : text;
+      this.chat.push({ role: 'user', text: storedText });
+      this.chatDraft = '';
+      this.photoUri = '';
+      if (this.chatSessionId === 0) {
+        this.chatSessionId = await Db.chatSessionCreate(
+          text.length > 20 ? `${text.substring(0, 20)}…` : text);
+      }
+      this.lastImage = photo;
+      this.lastImageSession = this.chatSessionId;
+      await Db.chatMessageAdd(this.chatSessionId, 'user', storedText);
+      await this.generateReply(text, turns, photo);
+    } catch (err) {
+      this.message = uri ? '无法读取图片或保存会话，请重新选择后再发。' : '保存会话失败';
+    } finally {
+      this.asking = false;
     }
-    await Db.chatMessageAdd(this.chatSessionId, 'user', text);
+  }
+
+  async generateReply(text: string, turns: ChatTurn[], photo: string = ''): Promise<void> {
+    const session = this.chatSessionId;
+    const signal = this.generation;
+    if (this.approvalSession !== session) {
+      this.allowedTools.clear();
+      this.approvalSession = session;
+    }
+    signal.approve = async (name: string, detail: string): Promise<boolean> => {
+      if (signal.stopped || session !== this.chatSessionId) return false;
+      if (this.allowedTools.has(name)) return true;
+      const label = TOOL_LABELS[PHONE_TOOL_NAMES.indexOf(name)] || name;
+      try {
+        const result = await promptAction.showDialog({
+          title: `允许梅子${label}？`, message: detail,
+          buttons: [{ text: '拒绝', color: '#595966' }, { text: '允许一次', color: '#96445D' },
+            { text: '本会话允许', color: '#96445D' }]
+        });
+        if (signal.stopped || session !== this.chatSessionId) return false;
+        if (result.index === 2) this.allowedTools.add(name);
+        return result.index === 1 || result.index === 2;
+      } catch (err) { return false; }
+    };
+    let received = '';
+    let thought = '';
     this.chat.push({ role: 'assistant', text: '', reasoning: '' });
     const answerIndex = this.chat.length - 1;
     this.lastStreamAt = 0;
     try {
       const answer = await Api.chatStreaming(text, turns, (partial: string, reasoning: string) => {
-        this.updateAssistant(answerIndex, partial, reasoning, false);
-      });
-      this.updateAssistant(answerIndex, answer, this.chat[answerIndex].reasoning ?? '', true);
-      await Db.chatMessageAdd(this.chatSessionId, 'assistant', answer);
+        if (signal.stopped) return;
+        received = partial;
+        thought = reasoning;
+        if (this.chatSessionId === session) this.updateAssistant(answerIndex, partial, reasoning, false);
+      }, signal, photo);
+      if (this.chatSessionId === session) this.updateAssistant(answerIndex, answer, thought, true);
+      if (session > 0) await Db.chatMessageAdd(session, 'assistant', answer);
     } catch (err) {
-      this.updateAssistant(answerIndex, `出错了：${err}`, '', true);
-    } finally {
-      this.asking = false;
+      const finalText = signal.stopped ? (received || '已停止生成') :
+        (photo ? `图片请求失败，请确认当前模型支持图片。\n${err}` : `出错了：${err}`);
+      if (this.chatSessionId === session) this.updateAssistant(answerIndex, finalText, thought, true);
+      if (signal.stopped && session > 0) await Db.chatMessageAdd(session, 'assistant', finalText);
     }
   }
 
@@ -1824,6 +2057,7 @@ struct Index {
     try {
       const result = await Api.login(user, pwd);
       this.accountName = result.username;
+      this.restartNotices();
       await this.reloadSport();
       this.message = `已登录 ${result.username}`;
       this.loginPwd = '';
@@ -1833,8 +2067,11 @@ struct Index {
   }
 
   async doLogout(): Promise<void> {
+    this.generation.stop();
+    this.allowedTools.clear();
     await Api.logout();
     this.accountName = '';
+    this.restartNotices();
     await this.reloadSport();
     this.loginUser = '';
     this.message = '已退出登录';
@@ -1880,8 +2117,16 @@ struct Index {
     await this.loadCampus();
   }
 
-  async pullAnnouncements(): Promise<void> {
-    const items = await Api.announcements(0);
+  async pullAnnouncements(manual: boolean = true): Promise<void> {
+    const epoch = ++this.noticeEpoch;
+    let items: Object[];
+    try {
+      items = await Api.announcements(0);
+    } catch (err) {
+      if (manual && epoch === this.noticeEpoch) this.message = '公告刷新失败，请稍后重试';
+      return;
+    }
+    if (epoch !== this.noticeEpoch) return;
     const rows: NoticeItem[] = [];
     for (const item of items) {
       const obj = item as Record<string, Object>;
@@ -1895,7 +2140,7 @@ struct Index {
       });
     }
     this.notices = rows;
-    this.message = rows.length > 0 ? `拉到 ${rows.length} 条公告` : '没有新公告';
+    if (manual) this.message = rows.length > 0 ? `拉到 ${rows.length} 条公告` : '没有新公告';
   }
 
   async searchPapers(): Promise<void> {
@@ -1981,6 +2226,49 @@ struct Index {
     }
   }
 
+  async searchAcrossSources(): Promise<void> {
+    const query = this.paperQuery.trim();
+    if (!query || this.paperBusy) return;
+    this.paperBusy = true;
+    try {
+      const text = await Api.literatureSearch(query, 10);
+      this.showPaperResult('综合检索', text || '未取得结果，请检查网络或更换关键词。');
+    } catch (err) {
+      this.message = '综合检索失败，请稍后重试';
+    } finally {
+      this.paperBusy = false;
+    }
+  }
+
+  showCitation(style: string): void {
+    const paper = this.selectedPaper();
+    if (!paper) return;
+    const text = Api.citation(paper.title, paper.authors, paper.year, '', '', style);
+    AlertDialog.show({ title: style === 'apa' ? 'APA 引用' : 'GB/T 7714 引用', message: text,
+      primaryButton: { value: '关闭', action: () => {} },
+      secondaryButton: { value: '复制', action: () => { this.copyText(text); } } });
+  }
+
+  async exportReference(): Promise<void> {
+    const paper = this.selectedPaper();
+    if (!paper) return;
+    try {
+      const opts = new picker.DocumentSaveOptions();
+      opts.newFileNames = ['reference.enw'];
+      const uris = await new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext).save(opts);
+      if (!uris.length) return;
+      const file = await fsKit.open(uris[0], fsKit.OpenMode.WRITE_ONLY | fsKit.OpenMode.TRUNC);
+      try {
+        await fsKit.write(file.fd, Api.endnoteText(paper.title, paper.authors, paper.year, '', '', paper.url));
+      } finally {
+        await fsKit.close(file);
+      }
+      this.message = '已导出 EndNote 引文';
+    } catch (err) {
+      this.message = '引文导出失败，请重新选择保存位置';
+    }
+  }
+
   async paperFlowAction(): Promise<void> {
     const paper = this.selectedPaper();
     if (paper === null) {
@@ -2023,11 +2311,28 @@ struct Index {
 
   async reloadLibrary(): Promise<void> {
     this.library = await Db.paperList();
+    if (!this.libraryProjects().includes(this.libraryProject)) this.libraryProject = '';
+    await this.filterLibrary();
+  }
+
+  libraryProjects(): string[] {
+    const names: string[] = [''];
+    for (const item of this.library) {
+      if (item.project && !names.includes(item.project)) names.push(item.project);
+    }
+    return names;
+  }
+
+  async filterLibrary(): Promise<void> {
+    const epoch = ++this.libraryFilterEpoch;
+    const rows = await Db.paperList(this.libraryQuery, this.libraryProject);
+    if (epoch === this.libraryFilterEpoch) this.filteredLibrary = rows;
   }
 
   openPaperEdit(item: PaperRow): void {
     this.paperEditId = item.id;
     this.paperNote = item.note;
+    this.paperProject = item.project;
     this.paperStars = item.stars;
     this.paperColor = item.color;
   }
@@ -2036,7 +2341,7 @@ struct Index {
     if (this.paperEditId === 0) {
       return;
     }
-    await Db.paperUpdate(this.paperEditId, this.paperNote, this.paperStars, this.paperColor);
+    await Db.paperUpdate(this.paperEditId, this.paperNote, this.paperStars, this.paperColor, this.paperProject.trim());
     this.paperEditId = 0;
     this.message = '文献已保存';
     await this.reloadLibrary();
@@ -2208,6 +2513,10 @@ struct Index {
   }
 
   clearChat(): void {
+    this.generation.stop();
+    this.photoUri = '';
+    this.lastImage = '';
+    this.stopReading();
     this.chat = [];
     this.chatSessionId = 0;
     this.drawer = 'none';
@@ -2226,6 +2535,10 @@ struct Index {
   }
 
   async loadSession(id: number): Promise<void> {
+    this.generation.stop();
+    this.photoUri = '';
+    this.lastImage = '';
+    this.stopReading();
     const rows = await Db.chatMessages(id);
     const lines: ChatLine[] = [];
     for (const row of rows) {
@@ -2379,21 +2692,21 @@ struct Index {
   attachMenu() {
     Column({ space: 2 }) {
       Row() {
-        Text('上传文件（读文本）').fontSize(13).fontColor('#1f2328')
+        Text('上传文件（读文本）').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(160)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { void this.pickAttachment(); })
       Row() {
-        Text('选择图片').fontSize(13).fontColor('#1f2328')
+        Text('选择图片').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(160)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { void this.attachPhoto(); })
       Row() {
-        Text('拍照').fontSize(13).fontColor('#1f2328')
+        Text('拍照').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(160)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -2403,7 +2716,7 @@ struct Index {
     .width(160)
     .padding(6)
     .borderRadius(12)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .shadow({ radius: 16, color: '#1F2A2A40', offsetY: 6 })
   }
 
@@ -2440,17 +2753,23 @@ struct Index {
     }
   }
 
-  /** 图片先落到应用目录，再把路径塞进输入框（接口暂不支持读图） */
+  /** 系统选择器的 URI 只在本次草稿中使用，按下发送后再解码。 */
   async saveImage(uri: string): Promise<void> {
-    const context = getContext(this) as common.UIAbilityContext;
-    const parts = uri.split('/');
-    const name = parts.length > 0 ? parts[parts.length - 1] : `image_${Date.now()}.jpg`;
-    const src = fsKit.openSync(uri, fsKit.OpenMode.READ_ONLY);
-    const dest = `${context.filesDir}/${name}`;
-    fsKit.copyFileSync(src.fd, dest);
-    fsKit.closeSync(src);
-    this.chatDraft = `【图片 ${name} 已存到 ${dest}】\n`;
-    this.message = '图片已保存到应用目录（当前接口不支持直接读图，可以让我用 fs_read 读文本）';
+    this.photoUri = uri;
+  }
+
+  stopReading(): void {
+    this.readingText = '';
+    this.reader.stop();
+  }
+
+  toggleReading(text: string): void {
+    if (this.readingText === text) { this.stopReading(); return; }
+    this.readingText = text;
+    void this.reader.read(text, (error: string) => {
+      this.readingText = '';
+      if (error) this.message = error;
+    });
   }
 
   copyText(text: string): void {
@@ -2487,6 +2806,11 @@ struct Index {
     if (lastUser.length === 0) {
       return;
     }
+    const hasPhoto = lastUser.startsWith('【附图】');
+    if (hasPhoto && (!this.lastImage || this.lastImageSession !== this.chatSessionId)) {
+      this.message = '重新生成这条回答需要重新选择原图';
+      return;
+    }
     if (this.chat.length > 0 && this.chat[this.chat.length - 1].role === 'assistant') {
       this.chat.pop();
     }
@@ -2496,20 +2820,11 @@ struct Index {
       // 忽略
     }
     const turns = this.chatTurns();
+    turns.pop();
     this.asking = true;
-    this.chat.push({ role: 'assistant', text: '', reasoning: '' });
-    const answerIndex = this.chat.length - 1;
-    this.lastStreamAt = 0;
+    this.generation = new ChatCancellation();
     try {
-      const answer = await Api.chatStreaming(lastUser, turns, (partial: string, reasoning: string) => {
-        this.updateAssistant(answerIndex, partial, reasoning, false);
-      });
-      this.updateAssistant(answerIndex, answer, this.chat[answerIndex].reasoning ?? '', true);
-      if (this.chatSessionId > 0) {
-        await Db.chatMessageAdd(this.chatSessionId, 'assistant', answer);
-      }
-    } catch (err) {
-      this.updateAssistant(answerIndex, `出错了：${err}`, '', true);
+      await this.generateReply(hasPhoto ? lastUser.slice(4) : lastUser, turns, hasPhoto ? this.lastImage : '');
     } finally {
       this.asking = false;
     }
@@ -2626,17 +2941,17 @@ struct Index {
       Row({ space: 8 }) {
         Text('✉')
           .fontSize(20)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .height(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { void this.openMailbox(); })
-        Text(this.today).fontSize(13).fontColor('#8a8f98').layoutWeight(1)
+        Text(this.today).fontSize(13).fontColor($r('app.color.secondary')).layoutWeight(1)
         Button('今天')
           .height(28)
           .fontSize(12)
           .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
+          .fontColor($r('app.color.content'))
           .onClick(() => {
             this.today = Db.today();
             this.reloadToday();
@@ -2645,7 +2960,7 @@ struct Index {
           .height(28)
           .fontSize(12)
           .backgroundColor('#eeeeee')
-          .fontColor('#2b2f36')
+          .fontColor($r('app.color.content'))
           .onClick(() => { this.pickDate(); })
       }
       .width('100%')
@@ -2667,29 +2982,29 @@ struct Index {
           Text(this.sportCount >= 0 ? `体育刷锻 · ${this.sportCount} 次` : '体育刷锻')
             .fontSize(15).fontWeight(500)
           Text([this.sportStatus, this.sportDate.length ? '更新于 ' + this.sportDate : '课外活动考勤'].filter((s: string): boolean => s.length > 0).join(' · '))
-            .fontSize(12).fontColor('#5c6270')
+            .fontSize(12).fontColor($r('app.color.secondary'))
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Button('查询').height(32).fontSize(14).onClick(() => { this.sportOpen = true; })
       }.width('100%').onClick(() => { this.sportOpen = true; })
 
       Row({ space: 10 }) {
-        Text('番茄钟').fontSize(13).fontColor('#5c6270')
+        Text('番茄钟').fontSize(13).fontColor($r('app.color.secondary'))
         Text(this.pomoOn ? this.pomoText() : '25:00')
           .fontSize(16)
           .fontWeight(600)
           .fontColor(this.pomoOn ? '#c8546a' : '#9a9aa2')
           .layoutWeight(1)
           .textAlign(TextAlign.End)
-        Button(this.pomoOn ? '停止' : '开始')
+        Button(this.pomoOn ? '进入专注' : '开始')
           .height(34)
           .fontSize(12)
           .backgroundColor(this.pomoOn ? '#FBE9EC' : '#eeeeee')
           .fontColor(this.pomoOn ? '#c8546a' : '#2b2f36')
           .onClick(() => {
             if (this.pomoOn) {
-              this.stopPomodoro();
+              this.focusOpen = true;
             } else {
-              this.startPomodoro();
+              void this.startPomodoro();
             }
           })
       }
@@ -2703,10 +3018,14 @@ struct Index {
         ForEach(this.events, (item: EventItem) => {
           ListItem() {
             Row({ space: 10 }) {
+              Row().width(4).height(30).borderRadius(2).backgroundColor(item.color || '#c8546a')
               Text(item.done ? '✓' : '○')
                 .fontSize(16)
                 .fontColor(item.done ? '#3f9e6a' : '#8a8f98')
-                .onClick(() => { void this.toggleDone(item.id, item.done); })
+                .onClick(() => {
+                  if (item.seriesComplete) this.confirmReopenSeries(item.id, this.today);
+                  else void this.toggleDone(item.id, item.done);
+                })
               Column({ space: 2 }) {
                 if (this.editingId === item.id) {
                   TextInput({ text: this.editingTitle })
@@ -2718,7 +3037,7 @@ struct Index {
                   Text(item.title).fontSize(15).decoration({ type: item.done ? TextDecorationType.LineThrough : TextDecorationType.None })
                 }
                 if (item.start.length > 0) {
-                  Text(item.start).fontSize(12).fontColor('#8a8f98')
+                  Text(item.start).fontSize(12).fontColor($r('app.color.secondary'))
                 }
               }
               .alignItems(HorizontalAlign.Start)
@@ -2731,7 +3050,7 @@ struct Index {
                   .onClick(() => { void this.saveEdit(item.id); })
                 Text('取消')
                   .fontSize(12)
-                  .fontColor('#8a8f98')
+                  .fontColor($r('app.color.secondary'))
                   .padding({ left: 6, right: 2 })
                   .onClick(() => {
                     this.editingId = 0;
@@ -2745,7 +3064,7 @@ struct Index {
                   .onClick(() => { void this.toggleReminder(item); })
                 Text('编辑')
                   .fontSize(12)
-                  .fontColor('#8a8f98')
+                  .fontColor($r('app.color.secondary'))
                   .padding({ left: 6, right: 2 })
                   .onClick(() => {
                     this.editingId = item.id;
@@ -2755,15 +3074,15 @@ struct Index {
                   .fontSize(12)
                   .fontColor('#c8546a')
                   .padding({ left: 6, right: 2 })
-                  .onClick(() => { void this.removeEvent(item.id); })
+                  .onClick(() => { this.removeEvent(item.id, item.repeat); })
               }
             }
             .width('100%')
             .padding(12)
             .borderRadius(12)
-            .backgroundColor('#F7F7FA')
+            .backgroundColor($r('app.color.panel'))
           }
-        }, (item: EventItem) => `${item.id}`)
+        }, (item: EventItem) => JSON.stringify(item))
       }
       .layoutWeight(1)
       .width('100%')
@@ -2802,7 +3121,7 @@ struct Index {
             Row({ space: 8 }) {
               Text(b.lang.length > 0 ? b.lang : '代码')
                 .fontSize(11)
-                .fontColor('#8a8f98')
+                .fontColor($r('app.color.secondary'))
                 .layoutWeight(1)
               Column() {
                 Image($r('app.media.md_copy'))
@@ -2822,7 +3141,7 @@ struct Index {
               Text(b.code)
                 .fontSize(13)
                 .lineHeight(19)
-                .fontColor('#1f2328')
+                .fontColor($r('app.color.content'))
                 .fontFamily('monospace')
                 .padding({ left: 12, right: 12, bottom: 12 })
                 .textAlign(TextAlign.Start)
@@ -2843,7 +3162,7 @@ struct Index {
             Text(b.marker)
               .fontSize(15)
               .lineHeight(15 * 1.65)
-              .fontColor('#2b2f36')
+              .fontColor($r('app.color.content'))
             Column() {
               this.richSpans(b.spans, 15, '#2b2f36', false)
             }
@@ -2889,7 +3208,7 @@ struct Index {
     Column({ space: 2 }) {
       if (this.aiProfiles.length === 0) {
         Row() {
-          Text('还没有配置接口').fontSize(13).fontColor('#8a8f98')
+          Text('还没有配置接口').fontSize(13).fontColor($r('app.color.secondary'))
         }
         .width(220)
         .padding(12)
@@ -2904,7 +3223,7 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(p.model.length > 0 ? p.model : '未填模型')
               .fontSize(11)
-              .fontColor('#9a9aa2')
+              .fontColor($r('app.color.secondary'))
               .maxLines(1)
           }
           .alignItems(HorizontalAlign.Start)
@@ -2920,7 +3239,7 @@ struct Index {
       }, (p: AiProfile, i: number) => `${i}-${p.name}`)
       Divider().color('#EEEEF1')
       Row() {
-        Text('管理接口…').fontSize(13).fontColor('#5c6270')
+        Text('管理接口…').fontSize(13).fontColor($r('app.color.secondary'))
       }
       .width(220)
       .padding({ left: 12, right: 12, top: 9, bottom: 9 })
@@ -2933,7 +3252,7 @@ struct Index {
     .width(220)
     .padding(6)
     .borderRadius(14)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .shadow({ radius: 18, color: '#1F2A2A40', offsetY: 6 })
   }
 
@@ -2983,7 +3302,7 @@ struct Index {
     }
     .width('80%')
     .height('100%')
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     .shadow({ radius: 16, color: '#332A2A40', offsetX: 4 })
   }
 
@@ -2991,7 +3310,7 @@ struct Index {
   historyDrawer() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Text('历史会话').fontSize(16).fontWeight(600).fontColor('#1f2328').layoutWeight(1)
+        Text('历史会话').fontSize(16).fontWeight(600).fontColor($r('app.color.content')).layoutWeight(1)
         Text('＋')
           .fontSize(20)
           .fontColor('#c8546a')
@@ -3001,7 +3320,7 @@ struct Index {
       .width('100%')
 
       if (this.sessions.length === 0) {
-        Text('还没有历史会话').fontSize(12).fontColor('#9a9aa2').width('100%')
+        Text('还没有历史会话').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
       }
       Scroll() {
         Column({ space: 6 }) {
@@ -3042,7 +3361,7 @@ struct Index {
             .width('100%')
             .padding(8)
             .borderRadius(8)
-            .backgroundColor(Color.White)
+            .backgroundColor($r('app.color.surface'))
           }, (session: ChatSessionRow) => `${session.id}-${session.title}`)
         }
         .width('100%')
@@ -3063,13 +3382,13 @@ struct Index {
   memoryDrawer() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Text('记忆').fontSize(16).fontWeight(600).fontColor('#1f2328').layoutWeight(1)
-        Text(`${this.memories.length} 条`).fontSize(11).fontColor('#9a9aa2')
+        Text('记忆').fontSize(16).fontWeight(600).fontColor($r('app.color.content')).layoutWeight(1)
+        Text(`${this.memories.length} 条`).fontSize(11).fontColor($r('app.color.secondary'))
       }
       .width('100%')
 
       if (this.memories.length === 0) {
-        Text('还没有记忆；让梅子「记住…」就会出现在这里').fontSize(12).fontColor('#9a9aa2').width('100%')
+        Text('还没有记忆；让梅子「记住…」就会出现在这里').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
       }
       Scroll() {
         Column({ space: 4 }) {
@@ -3077,17 +3396,17 @@ struct Index {
             if (line.kind === 0) {
               Text(`📁 ${line.title}`)
                 .fontSize(12)
-                .fontColor('#8a8f98')
+                .fontColor($r('app.color.secondary'))
                 .width('100%')
                 .padding({ left: 4 + line.id * 14, top: 6, bottom: 2 })
             } else {
               Text(line.title)
                 .fontSize(13)
-                .fontColor('#1f2328')
+                .fontColor($r('app.color.content'))
                 .width('100%')
                 .padding(10)
                 .borderRadius(8)
-                .backgroundColor(Color.White)
+                .backgroundColor($r('app.color.surface'))
                 .onClick(() => {
                   const item = this.findMemory(line.id);
                   if (item !== null) {
@@ -3118,11 +3437,11 @@ struct Index {
       Row({ space: 8 }) {
         Text('‹')
           .fontSize(22)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(32)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.drawer = 'memory'; })
-        Text('编辑记忆').fontSize(16).fontWeight(600).fontColor('#1f2328').layoutWeight(1)
+        Text('编辑记忆').fontSize(16).fontWeight(600).fontColor($r('app.color.content')).layoutWeight(1)
         Text('保存')
           .fontSize(13)
           .fontColor('#c8546a')
@@ -3182,7 +3501,7 @@ struct Index {
   @Builder
   mailFolderRow(label: string, glyph: string, kind: string) {
     Row({ space: 12 }) {
-      Text(glyph).fontSize(16).fontColor('#8a8f98').width(22).textAlign(TextAlign.Center)
+      Text(glyph).fontSize(16).fontColor($r('app.color.secondary')).width(22).textAlign(TextAlign.Center)
       Text(label)
         .fontSize(15)
         .fontColor(this.mailKind === kind ? '#c8546a' : '#1f2328')
@@ -3203,7 +3522,7 @@ struct Index {
   mailMenu() {
     Column({ space: 2 }) {
       Row() {
-        Text('附件').fontSize(13).fontColor('#1f2328')
+        Text('附件').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(150)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -3212,7 +3531,7 @@ struct Index {
         promptAction.showToast({ message: '附件在邮件里：点开任意邮件，附件列在正文下方', duration: 2000 });
       })
       Row() {
-        Text('设置').fontSize(13).fontColor('#1f2328')
+        Text('设置').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(150)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -3226,14 +3545,14 @@ struct Index {
     .width(150)
     .padding(6)
     .borderRadius(12)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .shadow({ radius: 16, color: '#1F2A2A40', offsetY: 6 })
   }
 
   @Builder
   mailFolderDrawer() {
     Column({ space: 0 }) {
-      Text('账户').fontSize(12).fontColor('#9a9aa2').width('100%')
+      Text('账户').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
         .padding({ left: 16, right: 16, top: 16, bottom: 6 })
       Row({ space: 10 }) {
         Text(this.mailAddress.length > 0 ? this.mailAddress.charAt(0).toUpperCase() : '?')
@@ -3248,10 +3567,10 @@ struct Index {
         Column({ space: 1 }) {
           Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
             .fontSize(14)
-            .fontColor('#1f2328')
+            .fontColor($r('app.color.content'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text('IMAP / SMTP').fontSize(11).fontColor('#9a9aa2')
+          Text('IMAP / SMTP').fontSize(11).fontColor($r('app.color.secondary'))
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -3275,7 +3594,7 @@ struct Index {
       Divider().color('#ECECF0')
       Row({ space: 10 }) {
         Text('＋').fontSize(16).fontColor('#c8546a').width(22).textAlign(TextAlign.Center)
-        Text('添加账户').fontSize(14).fontColor('#5c6270')
+        Text('添加账户').fontSize(14).fontColor($r('app.color.secondary'))
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 12 })
@@ -3288,7 +3607,7 @@ struct Index {
     }
     .width('80%')
     .height('100%')
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     .shadow({ radius: 16, color: '#332A2A40', offsetX: 4 })
     .alignItems(HorizontalAlign.Start)
   }
@@ -3299,21 +3618,21 @@ struct Index {
       Row({ space: 4 }) {
         Text('‹')
           .fontSize(24)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.mailOpen = false; })
         Text('☰')
           .fontSize(20)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.mailDrawerOpen = true; })
         Column({ space: 1 }) {
-          Text(this.mailFolderLabel(this.mailKind)).fontSize(24).fontWeight(700).fontColor('#1f2328')
+          Text(this.mailFolderLabel(this.mailKind)).fontSize(24).fontWeight(700).fontColor($r('app.color.content'))
           Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
             .fontSize(11)
-            .fontColor('#9a9aa2')
+            .fontColor($r('app.color.secondary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -3327,7 +3646,7 @@ struct Index {
           .onClick(() => { this.mailCompose = true; })
         Text('⋯')
           .fontSize(20)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .textAlign(TextAlign.Center)
           .bindMenu(this.mailMenu)
@@ -3352,7 +3671,7 @@ struct Index {
       }
 
       if (this.mailLoading && this.mailList.length === 0) {
-        Text('正在读取…').fontSize(12).fontColor('#9a9aa2').width('100%')
+        Text('正在读取…').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
           .textAlign(TextAlign.Center).margin({ top: 40 })
       }
 
@@ -3364,7 +3683,7 @@ struct Index {
                 Text(this.mailKind === 'SENT' || this.mailKind === 'OUTBOX' ? `发给：${item.to}` : item.from)
                   .fontSize(15)
                   .fontWeight(600)
-                  .fontColor('#1f2328')
+                  .fontColor($r('app.color.content'))
                   .layoutWeight(1)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3373,14 +3692,14 @@ struct Index {
               .width('100%')
               Text((item.hasAttachment ? '📎 ' : '') + (item.subject.length > 0 ? item.subject : '（无主题）'))
                 .fontSize(13)
-                .fontColor('#2b2f36')
+                .fontColor($r('app.color.content'))
                 .width('100%')
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (item.preview.length > 0) {
                 Text(item.preview)
                   .fontSize(11)
-                  .fontColor('#9a9aa2')
+                  .fontColor($r('app.color.secondary'))
                   .width('100%')
                   .maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3407,11 +3726,11 @@ struct Index {
       Row({ space: 6 }) {
         Text('‹')
           .fontSize(24)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.mailCompose = false; })
-        Text('写邮件').fontSize(18).fontWeight(700).fontColor('#1f2328').layoutWeight(1)
+        Text('写邮件').fontSize(18).fontWeight(700).fontColor($r('app.color.content')).layoutWeight(1)
         Text(this.mailBusy ? '发送中…' : '发送')
           .fontSize(15)
           .fontColor('#c8546a')
@@ -3423,7 +3742,7 @@ struct Index {
       Divider().color('#ECECF0')
 
       Row({ space: 8 }) {
-        Text('收件人').fontSize(14).fontColor('#8a8f98').width(58)
+        Text('收件人').fontSize(14).fontColor($r('app.color.secondary')).width(58)
         TextInput({ text: this.mailTo, placeholder: '必填' })
           .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
           .onChange((v: string) => { this.mailTo = v; })
@@ -3433,7 +3752,7 @@ struct Index {
       Divider().color('#F0F0F3')
 
       Row({ space: 8 }) {
-        Text('抄送').fontSize(14).fontColor('#8a8f98').width(58)
+        Text('抄送').fontSize(14).fontColor($r('app.color.secondary')).width(58)
         TextInput({ text: this.mailCc, placeholder: 'Cc' })
           .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
           .onChange((v: string) => { this.mailCc = v; })
@@ -3443,7 +3762,7 @@ struct Index {
       Divider().color('#F0F0F3')
 
       Row({ space: 8 }) {
-        Text('主题').fontSize(14).fontColor('#8a8f98').width(58)
+        Text('主题').fontSize(14).fontColor($r('app.color.secondary')).width(58)
         TextInput({ text: this.mailSubject, placeholder: '主题' })
           .layoutWeight(1).height(44).backgroundColor(Color.Transparent)
           .onChange((v: string) => { this.mailSubject = v; })
@@ -3461,7 +3780,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
   }
 
   @Builder
@@ -3470,14 +3789,14 @@ struct Index {
       Row({ space: 6 }) {
         Text('‹')
           .fontSize(24)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(34)
           .textAlign(TextAlign.Center)
           .onClick(() => { this.mailReading = false; })
         Text(this.mailReadingSubject.length > 0 ? this.mailReadingSubject : '（无主题）')
           .fontSize(16)
           .fontWeight(700)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3487,24 +3806,29 @@ struct Index {
       Divider().color('#ECECF0')
       Scroll() {
         Column({ space: 10 }) {
-          Text(this.mailReadingFrom).fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
-          Text(this.mailReadingDate).fontSize(11).fontColor('#9a9aa2').width('100%')
+          Text(this.mailReadingFrom).fontSize(14).fontWeight(600).fontColor($r('app.color.content')).width('100%')
+          Text(this.mailReadingDate).fontSize(11).fontColor($r('app.color.secondary')).width('100%')
           Divider().color('#F0F0F3')
-          Text(this.mailReadingBody).fontSize(14).fontColor('#2b2f36').width('100%').lineHeight(22)
+          Text(this.mailReadingBody).fontSize(14).fontColor($r('app.color.content')).width('100%').lineHeight(22)
+          if (!this.mailLoading) {
+            MailReviewPanel({ seq: this.mailReadingSeq, folder: this.mailKind, subject: this.mailReadingSubject,
+              date: this.mailReadingDate, body: this.mailReadingBody, attachments: this.mailAttachments,
+              changed: () => { void this.reloadToday(); void this.reloadMonth(); void this.reloadDay(); } })
+          }
           if (this.mailAttachments.length > 0) {
             Divider().color('#F0F0F3')
-            Text('附件').fontSize(12).fontColor('#9a9aa2').width('100%')
+            Text('附件').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
             ForEach(this.mailAttachments, (att: MailAttachment) => {
               Row({ space: 8 }) {
                 Text('📎').fontSize(14)
                 Column({ space: 1 }) {
                   Text(att.name)
                     .fontSize(13)
-                    .fontColor('#1f2328')
+                    .fontColor($r('app.color.content'))
                     .width('100%')
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(this.mailSize(att.size)).fontSize(10).fontColor('#9a9aa2')
+                  Text(this.mailSize(att.size)).fontSize(10).fontColor($r('app.color.secondary'))
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
@@ -3530,7 +3854,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
   }
 
   @Builder
@@ -3558,7 +3882,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
   }
 
   @Builder
@@ -3569,7 +3893,7 @@ struct Index {
         Row({ space: 8 }) {
           Text('☰')
             .fontSize(22)
-            .fontColor('#1f2328')
+            .fontColor($r('app.color.content'))
             .width(38)
             .height(38)
             .textAlign(TextAlign.Center)
@@ -3581,15 +3905,15 @@ struct Index {
             .textAlign(TextAlign.Center)
             .onClick(() => { void this.openMemory(); })
           Row({ space: 4 }) {
-            Text('梅子').fontSize(16).fontWeight(600).fontColor('#1f2328')
-            Text('›').fontSize(18).fontColor('#9a9aa2')
+            Text('梅子').fontSize(16).fontWeight(600).fontColor($r('app.color.content'))
+            Text('›').fontSize(18).fontColor($r('app.color.secondary'))
           }
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
           .bindMenu(this.modelMenuBuilder)
           Text('✎')
             .fontSize(20)
-            .fontColor('#1f2328')
+            .fontColor($r('app.color.content'))
             .width(38)
             .height(38)
             .textAlign(TextAlign.Center)
@@ -3603,9 +3927,9 @@ struct Index {
               .fontSize(36)
               .fontWeight(700)
               .letterSpacing(6)
-              .fontColor('#2b2f36')
-            Text('有什么可以帮你？').fontSize(22).fontWeight(600).fontColor('#2b2f36')
-            Text('问日程、作业、文献，或直接说「帮我写…」').fontSize(13).fontColor('#8a8f98')
+              .fontColor($r('app.color.content'))
+            Text('有什么可以帮你？').fontSize(22).fontWeight(600).fontColor($r('app.color.content'))
+            Text('问日程、作业、文献，或直接说「帮我写…」').fontSize(13).fontColor($r('app.color.secondary'))
           }
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
@@ -3620,7 +3944,7 @@ struct Index {
                       Text(line.text)
                         .fontSize(15)
                         .lineHeight(22)
-                        .fontColor('#1f2328')
+                        .fontColor($r('app.color.content'))
                         .padding(12)
                         .borderRadius(20)
                         .backgroundColor('#F1F1F3')
@@ -3629,10 +3953,10 @@ struct Index {
                       Column({ space: 6 }) {
                         if ((line.reasoning ?? '').length > 0) {
                           Column({ space: 4 }) {
-                            Text('思考过程').fontSize(10).fontColor('#9a9aa2').width('100%')
+                            Text('思考过程').fontSize(10).fontColor($r('app.color.secondary')).width('100%')
                             Text(line.reasoning)
                               .fontSize(12)
-                              .fontColor('#8a8f98')
+                              .fontColor($r('app.color.secondary'))
                               .maxLines(10)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                               .width('100%')
@@ -3660,6 +3984,8 @@ struct Index {
                       .borderRadius(16)
                       .justifyContent(FlexAlign.Center)
                       .onClick(() => { this.copyText(line.text); })
+                      Text(this.readingText === line.text ? '停止朗读' : '朗读').fontSize(12).padding(6)
+                        .onClick(() => { this.toggleReading(line.text); })
                       Column() {
                         Image($r('app.media.md_refresh')).width(16).height(16).fillColor('#8a8f98')
                       }
@@ -3704,7 +4030,11 @@ struct Index {
               .height(38)
               .textAlign(TextAlign.Center)
               .bindMenu(this.attachMenu)
-            TextInput({ text: this.chatDraft, placeholder: 'Ask 梅子…' })
+            if (this.photoUri) {
+              Image(this.photoUri).width(34).height(34).borderRadius(6)
+              Text('移除').fontSize(11).onClick(() => { this.photoUri = ''; })
+            }
+            TextInput({ text: this.chatDraft, placeholder: this.photoUri ? '询问这张图片…' : 'Ask 梅子…' })
               .layoutWeight(1)
               .height(44)
               .fontSize(15)
@@ -3722,14 +4052,16 @@ struct Index {
                 .width(34)
                 .height(34)
                 .borderRadius(17)
-                .backgroundColor(this.chatDraft.trim().length > 0 ? '#c8546a' : '#D9D9DE')
-              Text(this.asking ? '…' : '↑').fontSize(17).fontColor('#FFFFFF')
+                .backgroundColor(this.asking || this.photoUri || this.chatDraft.trim().length > 0 ? '#c8546a' : '#D9D9DE')
+              Text(this.asking ? '■' : '↑').fontSize(17).fontColor('#FFFFFF')
             }
             .width(34)
             .height(34)
             .margin({ right: 4 })
             .onClick(() => {
-              if (!this.asking) {
+              if (this.asking) {
+                this.generation.stop();
+              } else {
                 void this.askMeizi();
               }
             })
@@ -3755,17 +4087,34 @@ struct Index {
     if (this.library.length === 0) {
       Text('还没有文献：去「文献」页选中一篇 → 加入文献库')
         .fontSize(12)
-        .fontColor('#9a9aa2')
+        .fontColor($r('app.color.secondary'))
         .width('100%')
     }
-    ForEach(this.library, (item: PaperRow) => {
+    if (this.library.length > 0) {
+      TextInput({ text: this.libraryQuery, placeholder: '搜索标题、作者、年份或笔记' })
+        .onChange((value: string) => { this.libraryQuery = value; void this.filterLibrary(); })
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(this.libraryProjects(), (project: string) => {
+            Button(project || '全部项目').fontSize(12).height(30)
+              .fontColor(project === this.libraryProject ? '#FFFFFF' : '#1f2328')
+              .backgroundColor(project === this.libraryProject ? '#c8546a' : '#F2F2F4')
+              .onClick(() => { this.libraryProject = project; void this.filterLibrary(); })
+          }, (project: string) => project)
+        }
+      }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
+      if (this.filteredLibrary.length === 0) {
+        Text('没有符合条件的文献').fontSize(12).width('100%')
+      }
+    }
+    ForEach(this.filteredLibrary, (item: PaperRow) => {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
           Column({ space: 2 }) {
-            Text(item.title).fontSize(14).fontColor('#1f2328').maxLines(2).width('100%')
+            Text(item.title).fontSize(14).fontColor($r('app.color.content')).maxLines(2).width('100%')
             Text(`${item.year} · ${item.authors}`)
               .fontSize(11)
-              .fontColor('#9a9aa2')
+              .fontColor($r('app.color.secondary'))
               .maxLines(1)
               .width('100%')
           }
@@ -3785,7 +4134,7 @@ struct Index {
               .fontColor(n <= item.stars ? '#f59e0b' : '#C7C9CE')
               .onClick(() => { void this.setPaperStars(item, n); })
           }, (n: number) => `${item.id}-${n}`)
-          Text(item.filePath.length > 0 ? '查看 PDF' : '下载').fontSize(11).fontColor('#5c6270').padding(4)
+          Text(item.filePath.length > 0 ? '查看 PDF' : '下载').fontSize(11).fontColor($r('app.color.secondary')).padding(4)
             .onClick(() => { void this.downloadLibraryPaper(item); })
           Text('问 AI').fontSize(11).fontColor('#c8546a').padding(4)
             .onClick(() => { this.askAiAboutPaper(item); })
@@ -3796,6 +4145,8 @@ struct Index {
 
         if (this.paperEditId === item.id) {
           Column({ space: 6 }) {
+            TextInput({ text: this.paperProject, placeholder: '项目名称' }).maxLength(80)
+              .onChange((value: string) => { this.paperProject = value; })
             Row({ space: 6 }) {
               ForEach(this.paperColors(), (color: string) => {
                 Circle()
@@ -3824,7 +4175,7 @@ struct Index {
                 .height(32)
                 .fontSize(12)
                 .backgroundColor('#F2F2F4')
-                .fontColor('#2b2f36')
+                .fontColor($r('app.color.content'))
                 .onClick(() => { this.paperEditId = 0; })
             }
             .width('100%')
@@ -3835,7 +4186,7 @@ struct Index {
       .width('100%')
       .padding(10)
       .borderRadius(12)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
     }, (item: PaperRow) =>
       `${item.id}-${item.stars}-${item.color}-${item.filePath}-${this.paperEditId === item.id ? 1 : 0}`)
     }
@@ -3850,11 +4201,11 @@ struct Index {
         Text(title)
           .fontSize(15)
           .fontWeight(500)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width('100%')
         Text(sub)
           .fontSize(11)
-          .fontColor('#9a9aa2')
+          .fontColor($r('app.color.secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -3866,7 +4217,7 @@ struct Index {
     .width('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .onClick(() => {
       this.settingsPage = key;
       if (key === 'papers') {
@@ -3882,11 +4233,11 @@ struct Index {
     Row({ space: 8 }) {
       Text('‹')
         .fontSize(22)
-        .fontColor('#1f2328')
+        .fontColor($r('app.color.content'))
         .width(32)
         .textAlign(TextAlign.Center)
         .onClick(() => { this.settingsPage = ''; })
-      Text(title).fontSize(18).fontWeight(600).fontColor('#1f2328').layoutWeight(1)
+      Text(title).fontSize(18).fontWeight(600).fontColor($r('app.color.content')).layoutWeight(1)
     }
     .width('100%')
     .padding({ bottom: 4 })
@@ -3900,17 +4251,27 @@ struct Index {
         Text(this.message).fontSize(12).fontColor('#c8546a').width('100%').padding(16)
       }
       if (this.settingsPage === '') {
-    Text('设置').fontSize(24).fontWeight(700).fontColor('#1f2328').width('100%')
+    Text('设置').fontSize(24).fontWeight(700).fontColor($r('app.color.content')).width('100%')
+    ThemePicker()
     this.settingsRow('账号', this.accountName.length > 0 ? `已登录：${this.accountName}` : '还没登录账号', 'account')
     this.settingsRow('教务与课程', '教务通知 / 作业 / 课程资源', 'campus')
     this.settingsRow('AI 接口', `${this.aiProfiles.length} 组配置`, 'ai')
     this.settingsRow('AI 工具权限', this.aiToolsOn ? '已开启' : '已关闭', 'tools')
     this.settingsRow('邮件', this.mailAddress.length > 0 ? this.mailAddress : '未配置', 'mail')
     this.settingsRow('小工具', '备忘 / 倒计时 / 闪卡', 'mini')
+    this.settingsRow('学生工作', '通讯录 / 定时提醒', 'student-work')
+    this.settingsRow('公式', 'LaTeX 预览、矩阵和 AI 转公式', 'formula')
+    this.settingsRow('本机文档', '按分类查看和导入 PDF', 'documents')
     this.settingsRow('我的文献库', this.library.length > 0 ? `${this.library.length} 篇` : '还没有收藏', 'papers')
     this.settingsRow('班级', this.classId.length > 0 ? `${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）` : '未加入', 'class')
     this.settingsRow('服务器与同步', this.serverUrl, 'sync')
     this.settingsRow('公告', this.notices.length > 0 ? `${this.notices.length} 条` : '点进去拉取', 'notice')
+      } else if (this.settingsPage === 'formula') {
+        this.settingsHeader('公式')
+        FormulaPanel()
+      } else if (this.settingsPage === 'documents') {
+        this.settingsHeader('本机文档')
+        LocalDocsPanel()
       } else if (this.settingsPage === 'account') {
         this.settingsAccountPage()
       } else if (this.settingsPage === 'campus') {
@@ -3925,6 +4286,10 @@ struct Index {
         this.settingsMailPage()
       } else if (this.settingsPage === 'mini') {
         this.settingsMiniPage()
+      } else if (this.settingsPage === 'student-work') {
+        this.settingsHeader('学生工作')
+        StudentContacts({ schedule: (title: string, date: string, time: string): Promise<number> =>
+          this.publishReminder(title, date, time, 0) })
       } else if (this.settingsPage === 'notice') {
         this.settingsNoticePage()
       } else if (this.settingsPage === 'class') {
@@ -3932,7 +4297,7 @@ struct Index {
     if (this.classId.length === 0) {
       Text('输入班级号加入（例如 fudan-2026-cs2）。第一个加入的人是管理员，可以发班级日程；同学都能看到班级安排，各自的私人日程不会共享。')
         .fontSize(11)
-        .fontColor('#8a8f98')
+        .fontColor($r('app.color.secondary'))
         .width('100%')
       Row({ space: 8 }) {
         TextInput({ text: this.classInput, placeholder: '班级号' })
@@ -3951,7 +4316,7 @@ struct Index {
       Text(`${this.classId}（${this.classRole === 'admin' ? '管理员' : '成员'}）`)
         .fontSize(14)
         .fontWeight(500)
-        .fontColor('#1f2328')
+        .fontColor($r('app.color.content'))
         .width('100%')
       Row({ space: 8 }) {
         Button('同步班级日程')
@@ -3959,7 +4324,7 @@ struct Index {
           .height(36)
           .fontSize(12)
           .backgroundColor('#F2F2F4')
-          .fontColor('#2b2f36')
+          .fontColor($r('app.color.content'))
           .onClick(() => { void this.reloadClass(); })
         if (this.classRole === 'admin') {
           Button('发班级日程')
@@ -3982,7 +4347,7 @@ struct Index {
         ? '你是管理员：在「日历」里点某一天，可以发班会通知和集体活动。'
         : '成员只能看班级日程；班会和活动由管理员发布。')
         .fontSize(11)
-        .fontColor('#9a9aa2')
+        .fontColor($r('app.color.secondary'))
         .width('100%')
     }
       } else if (this.settingsPage === 'papers') {
@@ -4003,7 +4368,7 @@ struct Index {
     Column({ space: 12 }) {
       this.settingsHeader('账号')
     Column({ space: 6 }) {
-      Text('学校').fontSize(13).fontWeight(500).fontColor('#1f2328').width('100%')
+      Text('学校').fontSize(13).fontWeight(500).fontColor($r('app.color.content')).width('100%')
       Row({ space: 6 }) {
         ForEach(this.schools, (item: SchoolInfo) => {
           Text(item.name)
@@ -4026,18 +4391,18 @@ struct Index {
     .width('100%')
     .padding(10)
     .borderRadius(12)
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     .alignItems(HorizontalAlign.Start)
 
     Column({ space: 4 }) {
       Text(`当前套餐：${this.entPlan === 'pro' ? 'Pro' : '免费'}`)
         .fontSize(13)
         .fontWeight(500)
-        .fontColor('#1f2328')
+        .fontColor($r('app.color.content'))
         .width('100%')
       Text(`可用能力：${this.entFeatures}`)
         .fontSize(11)
-        .fontColor('#8a8f98')
+        .fontColor($r('app.color.secondary'))
         .width('100%')
       Text('现阶段所有功能免费开放；付费能力（论文查重 / 美化 / AI 率）已在服务器预留，上线后按账号权益自动生效。')
         .fontSize(10)
@@ -4047,9 +4412,11 @@ struct Index {
     .width('100%')
     .padding(10)
     .borderRadius(12)
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     .alignItems(HorizontalAlign.Start)
   if (this.accountName.length > 0) {
+    CampusVerification({ school: this.schoolId ? this.schoolLabel() : '' })
+    AccountTools({ signedIn: true })
     Text(`已登录：${this.accountName}`)
       .fontSize(14)
       .width('100%')
@@ -4066,11 +4433,12 @@ struct Index {
     Text('还没登录账号')
       .fontSize(14)
       .width('100%')
-    Text('用 DanLume 账号登录；忘记密码可用注册邮箱在网页版找回')
+    Text('使用 DanLume 用户名或邮箱登录')
       .fontSize(12)
-      .fontColor('#8a8f98')
+      .fontColor($r('app.color.secondary'))
       .width('100%')
-    TextInput({ text: this.loginUser, placeholder: '学号 / 用户名' })
+    AccountTools({ signedIn: false })
+    TextInput({ text: this.loginUser, placeholder: '邮箱 / 用户名' })
       .height(40)
       .width('100%')
       .borderRadius(10)
@@ -4104,24 +4472,24 @@ struct Index {
         .height(40)
         .width('100%')
         .backgroundColor('#eeeeee')
-        .fontColor('#2b2f36')
+        .fontColor($r('app.color.content'))
         .onClick(() => { void this.syncCampus(); })
 
       // eLearning 作业通知（桌面端同步下发，手机端只读）
       Column({ space: 6 }) {
-        Text('eLearning 作业通知').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        Text('eLearning 作业通知').fontSize(14).fontWeight(600).fontColor($r('app.color.content')).width('100%')
         if (this.campusHomeworks.length === 0) {
           Text('还没有作业。先在电脑端登录 eLearning 并同步一次，这里就会出现。')
-            .fontSize(12).fontColor('#9a9aa2').width('100%')
+            .fontSize(12).fontColor($r('app.color.secondary')).width('100%')
         } else {
           ForEach(this.campusHomeworks, (h: HomeworkRow) => {
             Column({ space: 2 }) {
               Text(h.title)
-                .fontSize(13).fontColor('#1f2328').width('100%')
+                .fontSize(13).fontColor($r('app.color.content')).width('100%')
                 .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
               Row({ space: 6 }) {
                 if (h.course.length > 0) {
-                  Text(h.course).fontSize(11).fontColor('#8a8f98')
+                  Text(h.course).fontSize(11).fontColor($r('app.color.secondary'))
                 }
                 if (h.due.length > 0) {
                   Text(h.due).fontSize(11).fontColor('#c8546a')
@@ -4131,7 +4499,7 @@ struct Index {
             .width('100%')
             .padding(10)
             .borderRadius(10)
-            .backgroundColor(Color.White)
+            .backgroundColor($r('app.color.surface'))
             .alignItems(HorizontalAlign.Start)
           })
         }
@@ -4139,24 +4507,24 @@ struct Index {
       .width('100%')
       .padding(12)
       .borderRadius(12)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
       .alignItems(HorizontalAlign.Start)
 
       // 教务通知（桌面端同步下发，手机端只读）
       Column({ space: 6 }) {
-        Text('教务通知').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        Text('教务通知').fontSize(14).fontWeight(600).fontColor($r('app.color.content')).width('100%')
         if (this.campusNotices.length === 0) {
           Text('还没有教务通知。先在电脑端把教务通知同步到账号，这里就会出现。')
-            .fontSize(12).fontColor('#9a9aa2').width('100%')
+            .fontSize(12).fontColor($r('app.color.secondary')).width('100%')
         } else {
           ForEach(this.campusNotices, (n: CampusNoticeRow) => {
             Row({ space: 8 }) {
               Column({ space: 2 }) {
                 Text(n.title)
-                  .fontSize(13).fontColor('#1f2328').width('100%')
+                  .fontSize(13).fontColor($r('app.color.content')).width('100%')
                   .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (n.publishedAt.length > 0) {
-                  Text(n.publishedAt).fontSize(11).fontColor('#8a8f98')
+                  Text(n.publishedAt).fontSize(11).fontColor($r('app.color.secondary'))
                 }
               }
               .layoutWeight(1)
@@ -4165,7 +4533,7 @@ struct Index {
             .width('100%')
             .padding(10)
             .borderRadius(10)
-            .backgroundColor(Color.White)
+            .backgroundColor($r('app.color.surface'))
             .alignItems(VerticalAlign.Top)
           })
         }
@@ -4173,21 +4541,21 @@ struct Index {
       .width('100%')
       .padding(12)
       .borderRadius(12)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
       .alignItems(HorizontalAlign.Start)
 
       // iCourse（占位）
       Column({ space: 4 }) {
-        Text('iCourse 课程资源').fontSize(14).fontWeight(600).fontColor('#1f2328').width('100%')
+        Text('iCourse 课程资源').fontSize(14).fontWeight(600).fontColor($r('app.color.content')).width('100%')
         Text('课程视频与课件资源，接入后可从手机端直接查看。')
-          .fontSize(12).fontColor('#8a8f98').width('100%')
+          .fontSize(12).fontColor($r('app.color.secondary')).width('100%')
         Text('尚未接入，后续通过电脑端同步或服务端代理开放。')
-          .fontSize(11).fontColor('#9a9aa2').width('100%')
+          .fontSize(11).fontColor($r('app.color.secondary')).width('100%')
       }
       .width('100%')
       .padding(12)
       .borderRadius(12)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
@@ -4198,12 +4566,15 @@ struct Index {
   settingsSyncPage() {
     Column({ space: 12 }) {
       this.settingsHeader('服务器与同步')
+      Text('网络与代理').fontSize(14).fontWeight(600)
+      Text('需要代理或校园 VPN 时，请先在系统网络设置中连接。若同步、收件或 AI 请求失败，请分别检查对应服务的地址与网络连接。')
+        .fontSize(12).fontColor($r('app.color.secondary')).width('100%')
 
   Button(this.syncing ? '同步中…' : '同步日程到云端')
     .height(40)
     .width('100%')
     .backgroundColor('#eeeeee')
-    .fontColor('#2b2f36')
+    .fontColor($r('app.color.content'))
     .onClick(() => { void this.doSync(); })
 
   Text('服务器地址')
@@ -4233,10 +4604,10 @@ struct Index {
   ForEach(this.aiProfiles, (p: AiProfile, i: number) => {
     Row({ space: 8 }) {
       Column({ space: 2 }) {
-        Text(p.name).fontSize(14).fontColor('#1f2328').width('100%')
+        Text(p.name).fontSize(14).fontColor($r('app.color.content')).width('100%')
         Text(p.model.length > 0 ? p.model : '未填模型')
           .fontSize(11)
-          .fontColor('#9a9aa2')
+          .fontColor($r('app.color.secondary'))
           .maxLines(1)
           .width('100%')
       }
@@ -4247,7 +4618,7 @@ struct Index {
       }
       Text('编辑')
         .fontSize(12)
-        .fontColor('#5c6270')
+        .fontColor($r('app.color.secondary'))
         .padding(4)
         .onClick(() => { this.pickAiProfile(i); })
       Text('删除')
@@ -4259,20 +4630,20 @@ struct Index {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
   }, (p: AiProfile, i: number) => `${i}-${p.name}`)
 
   Button('＋ 新增一组接口')
     .height(36)
     .width('100%')
     .backgroundColor('#F2F2F4')
-    .fontColor('#2b2f36')
+    .fontColor($r('app.color.content'))
     .onClick(() => { this.newAiProfile(); })
 
   if (this.aiEditIndex !== -1) {
     Text('正在编辑（改完点下面的保存）')
       .fontSize(11)
-      .fontColor('#8a8f98')
+      .fontColor($r('app.color.secondary'))
       .width('100%')
     TextInput({ text: this.aiName, placeholder: '名字，如「DeepSeek」' })
       .height(40)
@@ -4299,7 +4670,7 @@ struct Index {
       .height(40)
       .width('100%')
       .backgroundColor('#eeeeee')
-      .fontColor('#2b2f36')
+      .fontColor($r('app.color.content'))
       .onClick(() => { void this.saveAi(); })
   }
 
@@ -4315,8 +4686,8 @@ struct Index {
 
   Row({ space: 10 }) {
     Column({ space: 2 }) {
-      Text('允许 AI 调用工具').fontSize(13).fontWeight(500).fontColor('#1f2328')
-      Text('关掉就只聊天，不动你的日程和设置').fontSize(11).fontColor('#8a8f98')
+      Text('允许 AI 调用工具').fontSize(13).fontWeight(500).fontColor($r('app.color.content'))
+      Text('关掉就只聊天，不动你的日程和设置').fontSize(11).fontColor($r('app.color.secondary'))
     }
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
@@ -4345,7 +4716,7 @@ struct Index {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     }
   }
   .width('100%')
@@ -4356,19 +4727,21 @@ struct Index {
   settingsMailPage() {
     Column({ space: 12 }) {
       this.settingsHeader('邮件')
+      MailWatchSettings({ check: (): Promise<number> => this.mailWatcher.check(),
+        refresh: () => { void this.reloadToday(); } })
 
       // 摘要行：已配置 / 未配置，点「配置 / 编辑」才展开表单
       Row({ space: 8 }) {
         Column({ space: 2 }) {
           Text(this.mailAddress.length > 0 ? this.mailAddress : '未配置邮箱')
             .fontSize(14)
-            .fontColor('#1f2328')
+            .fontColor($r('app.color.content'))
             .width('100%')
           Text(this.mailAddress.length > 0
             ? `SMTP ${this.mailSmtpHost}:${this.mailSmtpPort} · IMAP ${this.mailImapHost}:${this.mailImapPort}`
             : '填邮箱地址 + 授权码，服务器地址可自动填')
             .fontSize(11)
-            .fontColor('#9a9aa2')
+            .fontColor($r('app.color.secondary'))
             .maxLines(2)
             .width('100%')
         }
@@ -4385,7 +4758,7 @@ struct Index {
       .width('100%')
       .padding(10)
       .borderRadius(10)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
 
       // 已配置且非编辑态：动作按钮 + 收件箱预览
       if (!this.mailEdit && this.mailAddress.length > 0) {
@@ -4395,14 +4768,14 @@ struct Index {
             .height(38)
             .fontSize(12)
             .backgroundColor('#eeeeee')
-            .fontColor('#2b2f36')
+            .fontColor($r('app.color.content'))
             .onClick(() => { void this.testMail(); })
           Button(this.mailBusy ? '处理中…' : '收件箱')
             .layoutWeight(1)
             .height(38)
             .fontSize(12)
             .backgroundColor('#eeeeee')
-            .fontColor('#2b2f36')
+            .fontColor($r('app.color.content'))
             .onClick(() => { void this.previewInbox(); })
         }
         .width('100%')
@@ -4412,13 +4785,13 @@ struct Index {
               Column({ space: 2 }) {
                 Text(h.subject.length > 0 ? h.subject : '（无主题）')
                   .fontSize(12)
-                  .fontColor('#1f2328')
+                  .fontColor($r('app.color.content'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
                 Text(h.from)
                   .fontSize(11)
-                  .fontColor('#9a9aa2')
+                  .fontColor($r('app.color.secondary'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
@@ -4432,7 +4805,7 @@ struct Index {
             .width('100%')
             .padding(8)
             .borderRadius(8)
-            .backgroundColor('#F7F7FA')
+            .backgroundColor($r('app.color.panel'))
             .onClick(() => { void this.openMail(h.index); })
           }, (h: MailHeader) => `${h.index}`)
         }
@@ -4443,7 +4816,7 @@ struct Index {
             .width('100%')
             .padding(10)
             .borderRadius(10)
-            .backgroundColor('#F7F7FA')
+            .backgroundColor($r('app.color.panel'))
         }
       }
 
@@ -4463,7 +4836,7 @@ struct Index {
         Row({ space: 8 }) {
           Text('QQ / 163 / 复旦 / Gmail 可一键填服务器')
             .fontSize(11)
-            .fontColor('#8a8f98')
+            .fontColor($r('app.color.secondary'))
             .layoutWeight(1)
           Button('自动填服务器')
             .height(32)
@@ -4512,7 +4885,7 @@ struct Index {
             .height(38)
             .fontSize(12)
             .backgroundColor('#eeeeee')
-            .fontColor('#2b2f36')
+            .fontColor($r('app.color.content'))
             .onClick(() => { this.mailEdit = false; })
         }
         .width('100%')
@@ -4520,11 +4893,11 @@ struct Index {
 
       Text('写信请到首页左上角 ✉ 打开邮箱页（收件箱 / 发件箱 / 写信都在那里）')
         .fontSize(11)
-        .fontColor('#8a8f98')
+        .fontColor($r('app.color.secondary'))
         .width('100%')
         .padding(10)
         .borderRadius(10)
-        .backgroundColor('#F7F7FA')
+        .backgroundColor($r('app.color.panel'))
 
     }
     .width('100%')
@@ -4540,31 +4913,8 @@ struct Index {
     .fontSize(13)
     .fontWeight(500)
     .width('100%')
-  Row({ space: 8 }) {
-    TextInput({ text: this.memoDraft, placeholder: '记一条备忘…' })
-      .layoutWeight(1)
-      .height(40)
-      .borderRadius(10)
-      .onChange((v: string) => { this.memoDraft = v; })
-    Button('记')
-      .width(56)
-      .height(40)
-      .fontSize(13)
-      .backgroundColor('#eeeeee')
-      .fontColor('#2b2f36')
-      .onClick(() => { void this.addMemoQuick(); })
-  }
-  .width('100%')
-  ForEach(this.memos, (item: MemoItem, i: number) => {
-    Text(item.body)
-      .fontSize(12)
-      .fontColor('#3a3a40')
-      .width('100%')
-      .padding(8)
-      .borderRadius(8)
-      .backgroundColor('#F7F7FA')
-      .onClick(() => { this.deleteMemo(item.id); })
-  }, (item: MemoItem, i: number) => `${item.id}-${item.body.length}`)
+  MemoEditor({ rows: this.memos, changed: () => { void this.reloadTools(); },
+    remove: (id: number) => { this.deleteMemo(id); } })
 
   Row({ space: 8 }) {
     TextInput({ text: this.cdTitle, placeholder: '倒计时名称' })
@@ -4582,7 +4932,7 @@ struct Index {
       .height(40)
       .fontSize(13)
       .backgroundColor('#eeeeee')
-      .fontColor('#2b2f36')
+      .fontColor($r('app.color.content'))
       .onClick(() => { void this.addCountdownQuick(); })
   }
   .width('100%')
@@ -4593,28 +4943,28 @@ struct Index {
       .width('100%')
       .padding(8)
       .borderRadius(8)
-      .backgroundColor('#F7F7FA')
+      .backgroundColor($r('app.color.panel'))
       .onClick(() => { this.deleteCountdown(item.id); })
   }, (item: CountdownItem, i: number) => `${item.id}-${item.date}`)
 
   Row({ space: 8 }) {
     Text(`共 ${this.flashTotal} 张闪卡`)
       .fontSize(12)
-      .fontColor('#5c6270')
+      .fontColor($r('app.color.secondary'))
       .layoutWeight(1)
     Button('抽一张')
       .height(36)
       .fontSize(12)
       .backgroundColor('#eeeeee')
-      .fontColor('#2b2f36')
+      .fontColor($r('app.color.content'))
       .onClick(() => { void this.nextFlashcard(); })
   }
   .width('100%')
   if (this.flashQ.length > 0) {
     Column({ space: 8 }) {
-      Text(this.flashQ).fontSize(13).fontColor('#1f2328').width('100%')
+      Text(this.flashQ).fontSize(13).fontColor($r('app.color.content')).width('100%')
       if (this.flashReveal) {
-        Text(this.flashA).fontSize(13).fontColor('#5c6270').width('100%')
+        Text(this.flashA).fontSize(13).fontColor($r('app.color.secondary')).width('100%')
       } else {
         Button('显示答案')
           .height(34)
@@ -4627,7 +4977,7 @@ struct Index {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor('#F7F7FA')
+    .backgroundColor($r('app.color.panel'))
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -4640,13 +4990,14 @@ struct Index {
   settingsNoticePage() {
     Column({ space: 12 }) {
       this.settingsHeader('公告')
+      Button('刷新公告').fontSize(13).onClick(() => { void this.pullAnnouncements(); })
   if (this.notices.length > 0) {
     ForEach(this.notices, (notice: NoticeItem) => {
       Column({ space: 2 }) {
         Text(notice.title).fontSize(14).width('100%')
         Text(notice.body)
           .fontSize(12)
-          .fontColor('#8a8f98')
+          .fontColor($r('app.color.secondary'))
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -4655,8 +5006,8 @@ struct Index {
       .width('100%')
       .padding(10)
       .borderRadius(10)
-      .backgroundColor('#F7F7FA')
-    }, (notice: NoticeItem) => `${notice.id}`)
+      .backgroundColor($r('app.color.panel'))
+    }, (notice: NoticeItem) => JSON.stringify(notice))
     }
   }
   .width('100%')
@@ -4673,7 +5024,7 @@ struct Index {
       .height(34)
       .textAlign(TextAlign.Center)
       .borderRadius(10)
-      .backgroundColor(Color.White)
+      .backgroundColor($r('app.color.surface'))
       .onClick(() => {
         if (!this.hasFeature(feature)) {
           this.message = label + '是订阅功能；现阶段服务器还没开放，上线后会按账号权益自动可用';
@@ -4714,6 +5065,8 @@ struct Index {
           .backgroundColor('#c8546a')
           .enabled(!this.paperBusy)
           .onClick(() => { void this.searchPapers(); })
+        Button('综合检索').height(40).fontSize(12).enabled(!this.paperBusy && this.paperQuery.trim().length > 0)
+          .onClick(() => { void this.searchAcrossSources(); })
       }
       .width('100%')
 
@@ -4760,13 +5113,13 @@ struct Index {
             .width('100%')
             .padding(10)
             .borderRadius(10)
-            .backgroundColor('#F7F7FA')
+            .backgroundColor($r('app.color.panel'))
             .copyOption(CopyOptions.LocalDevice)
         }
       }
 
       if (this.message.length > 0) {
-        Text(this.message).fontSize(12).fontColor('#8a8f98').width('100%')
+        Text(this.message).fontSize(12).fontColor($r('app.color.secondary')).width('100%')
       }
 
       List({ space: 8 }) {
@@ -4784,7 +5137,7 @@ struct Index {
                 Text(paper.title).fontSize(14).width('100%')
                 Text(`${paper.year} · ${paper.authors}`)
                   .fontSize(12)
-                  .fontColor('#8a8f98')
+                  .fontColor($r('app.color.secondary'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
@@ -4802,7 +5155,7 @@ struct Index {
             .width('100%')
             .padding(10)
             .borderRadius(10)
-            .backgroundColor('#F7F7FA')
+            .backgroundColor($r('app.color.panel'))
           }
         }, (paper: PaperHit, i: number) => `${paper.url}-${i}`)
       }
@@ -4818,6 +5171,11 @@ struct Index {
           this.paperAction('加入文献库', () => { void this.paperAddAction(); })
         }
         .width('100%')
+        Row({ space: 6 }) {
+          this.paperAction('GB/T 引用', () => { this.showCitation('gbt'); })
+          this.paperAction('APA 引用', () => { this.showCitation('apa'); })
+          this.paperAction('导出 .enw', () => { void this.exportReference(); })
+        }.width('100%')
         this.paperToolsRow()
       }
     }
@@ -4830,12 +5188,12 @@ struct Index {
   paperAction(label: string, action: () => void) {
     Text(label)
       .fontSize(12)
-      .fontColor('#1f2328')
+      .fontColor($r('app.color.content'))
       .layoutWeight(1)
       .height(38)
       .textAlign(TextAlign.Center)
       .borderRadius(10)
-      .backgroundColor(Color.White)
+      .backgroundColor($r('app.color.surface'))
       .onClick(action)
   }
 
@@ -4846,17 +5204,17 @@ struct Index {
       Row({ space: 10 }) {
         Text('✕')
           .fontSize(16)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(36)
           .height(36)
           .textAlign(TextAlign.Center)
           .borderRadius(18)
           .backgroundColor('#F1F2F4')
           .onClick(() => { this.cancelEdit(); })
-        Text(this.editEventId > 0 ? '编辑日程' : '新建日程')
+        Text(this.editEventId > 0 ? (this.editRepeat ? '编辑重复系列' : '编辑日程') : '新建日程')
           .fontSize(17)
           .fontWeight(600)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .layoutWeight(1)
           .textAlign(TextAlign.Center)
         Text('✓')
@@ -4888,11 +5246,11 @@ struct Index {
           }
           .width('100%')
           .borderRadius(16)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
 
           Column() {
             Row({ space: 8 }) {
-              Text('全天').fontSize(15).fontColor('#1f2328').layoutWeight(1)
+              Text('全天').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.editAllDay })
                 .selectedColor('#c8546a')
                 .onChange((v: boolean) => { this.editAllDay = v; })
@@ -4903,8 +5261,8 @@ struct Index {
 
             Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
             Row({ space: 8 }) {
-              Text('日期').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-              Text(this.editDate).fontSize(13).fontColor('#8a8f98')
+              Text('日期').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+              Text(this.editDate).fontSize(13).fontColor($r('app.color.secondary'))
               Text('›').fontSize(16).fontColor('#C7C9CE')
             }
             .width('100%')
@@ -4915,8 +5273,8 @@ struct Index {
             if (!this.editAllDay) {
               Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
               Row({ space: 8 }) {
-                Text('开始').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-                Text(this.editStart).fontSize(13).fontColor('#8a8f98')
+                Text('开始').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+                Text(this.editStart).fontSize(13).fontColor($r('app.color.secondary'))
                 Text('›').fontSize(16).fontColor('#C7C9CE')
               }
               .width('100%')
@@ -4926,8 +5284,8 @@ struct Index {
 
               Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
               Row({ space: 8 }) {
-                Text('结束').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-                Text(this.editEnd).fontSize(13).fontColor('#8a8f98')
+                Text('结束').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+                Text(this.editEnd).fontSize(13).fontColor($r('app.color.secondary'))
                 Text('›').fontSize(16).fontColor('#C7C9CE')
               }
               .width('100%')
@@ -4938,36 +5296,55 @@ struct Index {
           }
           .width('100%')
           .borderRadius(16)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
 
           Column() {
             Row({ space: 8 }) {
-              Text('提醒').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-              Text(this.remindTextOf(this.editRemind)).fontSize(13).fontColor('#8a8f98')
+              Text('提醒').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+              Text(this.remindTextOf(this.editRemind)).fontSize(13).fontColor($r('app.color.secondary'))
               Text('›').fontSize(16).fontColor('#C7C9CE')
             }
             .width('100%')
             .height(52)
             .padding({ left: 12, right: 12 })
             .bindMenu(this.remindMenu)
+            Row({ space: 8 }) {
+              Text('颜色').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+              ForEach(['', '#3f9e6a', '#3b82f6', '#f59e0b', '#9269b4'], (color: string) => {
+                Circle().width(23).height(23).fill(color || '#c8546a')
+                  .border({ width: this.editColor === color ? 2 : 0, color: '#1f2328' })
+                  .onClick(() => { this.editColor = color; })
+              }, (color: string) => color)
+            }.width('100%').height(52).padding({ left: 12, right: 12 })
             Divider().color('#EFEFF3').margin({ left: 12, right: 12 })
             Row({ space: 8 }) {
-              Text('重复').fontSize(15).fontColor('#1f2328').layoutWeight(1)
-              Text('不重复').fontSize(13).fontColor('#8a8f98')
+              Text('重复').fontSize(15).fontColor($r('app.color.content')).layoutWeight(1)
+              Select([{ value: '不重复' }, { value: '每天' }, { value: '每周' }, { value: '每月' }, { value: '每年' }])
+                .value(this.repeatLabels[this.editRepeat] || '不重复')
+                .onSelect((index: number) => { this.editRepeat = ['', 'daily', 'weekly', 'monthly', 'yearly'][index]; })
             }
             .width('100%')
             .height(52)
             .padding({ left: 12, right: 12 })
+            if (this.editRepeat) {
+              Row({ space: 8 }) {
+                Text('重复截止').fontSize(15).layoutWeight(1)
+                Button(this.editUntil || '不限日期').height(32).fontSize(12).onClick(() => { this.pickEditDate(true); })
+                if (this.editUntil) {
+                  Button('清除').height(32).fontSize(12).onClick(() => { this.editUntil = ''; })
+                }
+              }.width('100%').height(52).padding({ left: 12, right: 12 })
+            }
           }
           .width('100%')
           .borderRadius(16)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
 
           if (this.editEventId > 0) {
             Button('删除日程')
               .height(46)
               .width('100%')
-              .backgroundColor(Color.White)
+              .backgroundColor($r('app.color.surface'))
               .fontColor('#c8546a')
               .fontSize(15)
               .onClick(() => { void this.deleteEditEvent(); })
@@ -4992,35 +5369,38 @@ struct Index {
   calMenu() {
     Column({ space: 2 }) {
       Row() {
-        Text('回到今天').fontSize(13).fontColor('#1f2328')
+        Text('回到今天').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(180)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { this.jumpToday(); })
       Row() {
-        Text('导入手机日历').fontSize(13).fontColor('#1f2328')
+        Text('导入手机日历').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(180)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { void this.importCalendar(); })
       Row() {
-        Text('导入电脑数据包').fontSize(13).fontColor('#1f2328')
+        Text('导入电脑数据包').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(180)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { void this.importComputer(); })
+      Row() { Text('导出 .dlpk 数据包').fontSize(13).fontColor($r('app.color.content')) }
+        .width(180).padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .onClick(() => { void this.exportBackup(); })
       Row() {
-        Text('导入 .ics / .vcs 日历').fontSize(13).fontColor('#1f2328')
+        Text('导入 .ics / .vcs 日历').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(180)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
       .borderRadius(8)
       .onClick(() => { void this.importIcs(); })
       Row() {
-        Text('导出当天到系统日历').fontSize(13).fontColor('#1f2328')
+        Text('导出当天到系统日历').fontSize(13).fontColor($r('app.color.content'))
       }
       .width(180)
       .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -5030,7 +5410,7 @@ struct Index {
     .width(180)
     .padding(6)
     .borderRadius(14)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .shadow({ radius: 18, color: '#1F2A2A40', offsetY: 6 })
   }
 
@@ -5041,29 +5421,29 @@ struct Index {
       Row({ space: 10 }) {
         Text('☰')
           .fontSize(18)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(38)
           .height(38)
           .textAlign(TextAlign.Center)
           .borderRadius(19)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
           .onClick(() => { this.jumpToday(); })
         Row({ space: 6 }) {
           Text(`${parseInt(this.month.slice(5, 7), 10)} 月`)
             .fontSize(28)
             .fontWeight(700)
-            .fontColor('#1f2328')
+            .fontColor($r('app.color.content'))
           Text(this.month.slice(0, 4))
             .fontSize(12)
-            .fontColor('#9a9aa2')
+            .fontColor($r('app.color.secondary'))
           Text('‹')
             .fontSize(16)
-            .fontColor('#8a8f98')
+            .fontColor($r('app.color.secondary'))
             .padding({ left: 6, right: 2 })
             .onClick(() => { this.shiftMonth(-1); })
           Text('›')
             .fontSize(16)
-            .fontColor('#8a8f98')
+            .fontColor($r('app.color.secondary'))
             .padding({ left: 2, right: 2 })
             .onClick(() => { this.shiftMonth(1); })
         }
@@ -5071,30 +5451,44 @@ struct Index {
         .alignItems(VerticalAlign.Bottom)
         Text('＋')
           .fontSize(22)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(38)
           .height(38)
           .textAlign(TextAlign.Center)
           .borderRadius(19)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
           .onClick(() => { this.openNewSheet(); })
         Text('⋯')
           .fontSize(20)
-          .fontColor('#1f2328')
+          .fontColor($r('app.color.content'))
           .width(38)
           .height(38)
           .textAlign(TextAlign.Center)
           .borderRadius(19)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
           .bindMenu(this.calMenu)
       }
       .width('100%')
 
+      Row({ space: 8 }) {
+        Button(this.showingWeek ? '切换到月视图' : '切换到周视图').height(32).fontSize(12)
+          .onClick(() => {
+            this.showingWeek = !this.showingWeek;
+            if (this.showingWeek && this.selDate.slice(0, 7) !== this.month) {
+              void this.selectDay(this.month + '-01');
+            } else {
+              void this.reloadMonth();
+            }
+          })
+        if (this.showingWeek) {
+          Text(`第 ${isoWeek(this.selDate || this.today)} 自然周`).fontSize(12)
+        }
+      }.width('100%')
       Row() {
-        ForEach(['日', '一', '二', '三', '四', '五', '六'], (weekday: string) => {
+        ForEach(this.showingWeek ? ['一', '二', '三', '四', '五', '六', '日'] : ['日', '一', '二', '三', '四', '五', '六'], (weekday: string) => {
           Text(weekday)
             .fontSize(11)
-            .fontColor('#9a9aa2')
+            .fontColor($r('app.color.secondary'))
             .textAlign(TextAlign.Center)
             .layoutWeight(1)
         }, (weekday: string) => weekday)
@@ -5125,9 +5519,13 @@ struct Index {
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
           .onClick(() => { this.selectDay(cell.date); })
-        }, (cell: DayCell) => `${cell.date}-${cell.day}`)
+        }, (cell: DayCell, index: number) => `${index}-${cell.date}-${cell.count}-${this.selDate}`)
       }
       .width('100%')
+      .gesture(PanGesture({ direction: PanDirection.Horizontal, distance: 36 })
+        .onActionEnd((event: GestureEvent) => {
+          if (this.showingWeek) this.shiftMonth(event.offsetX < 0 ? 1 : -1);
+        }))
 
       // 选中这天：大标题 + 日程卡片
       Scroll() {
@@ -5136,24 +5534,25 @@ struct Index {
             Text(this.selDate === Db.today() ? '今天' : this.dayLabel())
               .fontSize(18)
               .fontWeight(700)
-              .fontColor('#1f2328')
+              .fontColor($r('app.color.content'))
             Text(this.dayRows.length > 0 ? `${this.dayRows.length} 条` : '没有日程')
               .fontSize(12)
-              .fontColor('#9a9aa2')
+              .fontColor($r('app.color.secondary'))
           }
           .width('100%')
 
           if (this.dayRows.length === 0) {
             Column() {
-              Text('这天还没有日程').fontSize(13).fontColor('#9a9aa2')
+              Text('这天还没有日程').fontSize(13).fontColor($r('app.color.secondary'))
             }
             .width('100%')
             .padding(24)
             .borderRadius(16)
-            .backgroundColor(Color.White)
+            .backgroundColor($r('app.color.surface'))
           }
           ForEach(this.dayRows, (row: EventRow) => {
             Row({ space: 10 }) {
+              Row().width(4).height(32).borderRadius(2).backgroundColor(row.color || '#c8546a')
               Column({ space: 3 }) {
                 Text(row.start_time.length > 0 ? row.start_time : '全天')
                   .fontSize(12)
@@ -5164,15 +5563,6 @@ struct Index {
               }
               .width(46)
               .alignItems(HorizontalAlign.Start)
-
-              Column() {
-                Circle()
-                  .width(9)
-                  .height(9)
-                  .fill(row.done ? '#C9CBD1' : '#c8546a')
-              }
-              .width(14)
-              .margin({ top: 4 })
 
               Column({ space: 3 }) {
                 Row({ space: 6 }) {
@@ -5206,19 +5596,19 @@ struct Index {
             .width('100%')
             .padding(14)
             .borderRadius(16)
-            .backgroundColor(Color.White)
+            .backgroundColor($r('app.color.surface'))
             .shadow({ radius: 10, color: '#0D2A2A40', offsetY: 2 })
             .onClick(() => { this.openEditSheet(row); })
-          }, (row: EventRow) => `${row.id}`)
+          }, (row: EventRow) => JSON.stringify(row))
 
           ForEach(this.classDayRows, (row: ClassEventRow) => {
             Row({ space: 10 }) {
               Column({ space: 3 }) {
                 Text(row.startTime.length > 0 ? row.startTime : '全天')
                   .fontSize(12)
-                  .fontColor('#5c6270')
+                  .fontColor($r('app.color.secondary'))
                 if (row.endTime.length > 0) {
-                  Text(row.endTime).fontSize(11).fontColor('#9a9aa2')
+                  Text(row.endTime).fontSize(11).fontColor($r('app.color.secondary'))
                 }
               }
               .width(46)
@@ -5228,7 +5618,7 @@ struct Index {
                   Text(row.title)
                     .fontSize(15)
                     .fontWeight(500)
-                    .fontColor('#1f2328')
+                    .fontColor($r('app.color.content'))
                     .layoutWeight(1)
                   Text('班级')
                     .fontSize(10)
@@ -5241,7 +5631,7 @@ struct Index {
                 if (row.description.length > 0) {
                   Text(row.description)
                     .fontSize(12)
-                    .fontColor('#9a9aa2')
+                    .fontColor($r('app.color.secondary'))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width('100%')
@@ -5269,7 +5659,7 @@ struct Index {
           .width('100%')
           .padding(14)
           .borderRadius(16)
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.surface'))
           .onClick(() => { this.openNewSheet(); })
 
           if (this.message.length > 0) {
@@ -5318,7 +5708,7 @@ struct Index {
       }
     })
     .barPosition(BarPosition.End)
-    .backgroundColor(Color.White)
+    .backgroundColor($r('app.color.surface'))
     .width('100%')
     .height('100%')
 
@@ -5338,6 +5728,15 @@ struct Index {
 
       if (this.mailOpen) {
         this.mailPage()
+      }
+      if (this.focusOpen) {
+        Column({ space: 22 }) {
+          Text('专注时间').fontSize(22).fontWeight(500)
+          Text(this.pomoText()).fontSize(64).fontWeight(700)
+          if (this.focusHint) { Text(this.focusHint).fontSize(13) }
+          Button('返回首页').onClick(() => { this.focusOpen = false; })
+          Button('结束专注').enabled(!this.focusBusy).onClick(() => { void this.stopPomodoro(); })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center).padding(24).backgroundColor('#FAF7F5')
       }
       if (this.sportOpen) {
         SportScorePanel({

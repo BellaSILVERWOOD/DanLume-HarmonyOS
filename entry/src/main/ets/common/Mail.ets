@@ -262,6 +262,7 @@ function decodeMime(raw: string): string {
 
 export class MailHeader {
   index: number = 0;
+  messageId: string = '';
   from: string = '';
   to: string = '';
   subject: string = '';
@@ -433,7 +434,7 @@ async function resolveFolder(client: ImapClient, kind: string): Promise<string> 
 }
 
 /** 读某个文件夹最近 limit 封的信头；kind = 'INBOX' | 'SENT' */
-export async function fetchMailList(kind: string, limit: number): Promise<MailHeader[]> {
+export async function fetchMailList(kind: string, limit: number, sender: string = ''): Promise<MailHeader[]> {
   const cfg = await loadMailConfig();
   if (cfg.address.length === 0 || cfg.auth.length === 0 || cfg.imapHost.length === 0) {
     throw new Error('还没配置邮箱（我的 → 邮件：地址、授权码、IMAP 服务器）');
@@ -461,6 +462,13 @@ export async function fetchMailList(kind: string, limit: number): Promise<MailHe
       return [];
     }
     const from = Math.max(1, total - n + 1);
+    if (sender.length) {
+      if (!/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(sender)) throw new Error('请输入完整的发件人邮箱');
+      const matches = parseSearchSeq(await client.exec(`SEARCH FROM "${sender}"`)).slice(-n);
+      if (!matches.length) return [];
+      const headers = await client.exec(`FETCH ${matches.join(',')} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])`);
+      return parseHeaders(headers, matches[0]);
+    }
     const fetch = await client.exec(
       `FETCH ${from}:${total} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])`);
     return parseHeaders(fetch, from);
@@ -1072,6 +1080,7 @@ function parseHeaders(raw: string, firstIndex: number): MailHeader[] {
     }
   }
   let index = firstIndex;
+  let messageId = '';
   let from = '';
   let to = '';
   let subject = '';
@@ -1082,6 +1091,7 @@ function parseHeaders(raw: string, firstIndex: number): MailHeader[] {
       if (from.length > 0 || subject.length > 0) {
         const h = new MailHeader();
         h.index = index;
+        h.messageId = messageId;
         h.from = from;
         h.to = to;
         h.subject = subject;
@@ -1093,9 +1103,12 @@ function parseHeaders(raw: string, firstIndex: number): MailHeader[] {
       subject = '';
       date = '';
       index = parseInt(fm[1], 10);
+      messageId = '';
       continue;
     }
-    if (line.startsWith('From:')) {
+    if (/^message-id:/i.test(line)) {
+      messageId = line.substring(11).trim();
+    } else if (/^from:/i.test(line)) {
       from = decodeMime(line.substring(5).trim());
     } else if (line.startsWith('To:')) {
       to = decodeMime(line.substring(3).trim());
@@ -1108,6 +1121,7 @@ function parseHeaders(raw: string, firstIndex: number): MailHeader[] {
   if (from.length > 0 || subject.length > 0) {
     const h = new MailHeader();
     h.index = index;
+    h.messageId = messageId;
     h.from = from;
     h.to = to;
     h.subject = subject;

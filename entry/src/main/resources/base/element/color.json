@@ -3,6 +3,10 @@
     {
       "name": "start_window_background",
       "value": "#FFFFFF"
-    }
+    },
+    { "name": "surface", "value": "#FFFFFF" },
+    { "name": "panel", "value": "#F7F7FA" },
+    { "name": "content", "value": "#1F2328" },
+    { "name": "secondary", "value": "#626773" }
   ]
 }
