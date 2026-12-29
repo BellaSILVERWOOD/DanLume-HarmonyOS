@@ -63,8 +63,8 @@ export async function exportDlpk(context: common.UIAbilityContext): Promise<stri
     writeText(manifestPath, JSON.stringify(manifest));
     writeText(readmePath, 'DanLume 鸿蒙数据库备份。账号与邮箱凭据需要重新填写。下载的 PDF 等独立文件未打入包中。');
     await zlib.compressFiles([dbPath, manifestPath, readmePath], zipPath, {});
-    const file = fs.openSync(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    try { fs.copyFileSync(zipPath, file.fd); } finally { fs.closeSync(file); }
+    const file: fs.File = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try { await fs.copyFile(zipPath, file.fd); } finally { await fs.close(file); }
     return '已导出 .dlpk 数据包';
   } finally {
     try {

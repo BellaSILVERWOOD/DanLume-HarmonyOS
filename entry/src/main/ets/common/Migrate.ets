@@ -247,11 +247,15 @@ export async function importIcsFile(context: common.UIAbilityContext): Promise<s
   if (uris.length === 0) {
     return '没有选择文件';
   }
-  const src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
-  const tmp = `${context.filesDir}/import_ics.ics`;
-  fs.copyFileSync(src.fd, tmp);
-  fs.closeSync(src);
-  const text = fs.readTextSync(tmp).replace(/^﻿/, '');
+  const tmp: string = `${context.cacheDir}/import_${Date.now()}_${Math.random()}.ics`;
+  const src: fs.File = await fs.open(uris[0], fs.OpenMode.READ_ONLY);
+  let text: string = '';
+  try {
+    try { await fs.copyFile(src.fd, tmp); } finally { await fs.close(src); }
+    text = (await fs.readText(tmp)).replace(/^\uFEFF/, '');
+  } finally {
+    try { await fs.unlink(tmp); } catch (_) {}
+  }
   if (text.indexOf('BEGIN:VEVENT') < 0) {
     return '这个文件里没有 VEVENT（不是 .ics / .vcs 日历？）';
   }
